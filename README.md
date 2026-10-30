@@ -161,6 +161,9 @@ and disabling the Explorer file verb through Settings. The application and test
 files use paths with spaces to exercise shell argument quoting. UI tests run serially
 within the desktop. Unit/functional tests and compilation run natively on both
 `windows-2022` (x64) and `windows-11-arm` (ARM64).
+Unit/functional test classes run serially so unrelated tests do not contend with
+the bounded waits in asynchronous, blocking-I/O, and WPF dispatcher tests.
+Concurrency within individual tests remains enabled.
 
 Native ARM64 desktop input is not currently gated: the hosted Windows 11 ARM
 image displays a first-logon privacy screen that blocks the app, reproduced in
