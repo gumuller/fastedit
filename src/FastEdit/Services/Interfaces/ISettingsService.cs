@@ -32,6 +32,7 @@ public interface ISettingsService
     bool WindowMaximized { get; set; }
     bool ExplorerVisible { get; set; }
     double ExplorerWidth { get; set; }
+    bool ShowHiddenFiles { get; set; }
     void Save();
     void AddRecentFile(string filePath);
 }

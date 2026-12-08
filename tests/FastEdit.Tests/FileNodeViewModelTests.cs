@@ -179,4 +179,37 @@ public class FileNodeViewModelTests
         var node = new FileNodeViewModel(@"C:\folder", true, _fileSystemService.Object);
         Assert.Equal("\uE8B7", node.Icon);
     }
+
+    [Fact]
+    public void LoadChildren_WhenShowHiddenFilesEnabled_IncludesDotfilesButSkipsDollarDirs()
+    {
+        _fileSystemService.Setup(f => f.GetDirectories(@"C:\root"))
+            .Returns(new[] { @"C:\root\.github", @"C:\root\$Recycle.Bin" });
+        _fileSystemService.Setup(f => f.GetFiles(@"C:\root", "*", false))
+            .Returns(new[] { @"C:\root\.gitignore", @"C:\root\README.md" });
+
+        var node = new FileNodeViewModel(
+            @"C:\root",
+            true,
+            _fileSystemService.Object,
+            showHiddenFilesProvider: () => true);
+        node.LoadChildren();
+
+        Assert.Contains(node.Children, c => c.Name == ".github");
+        Assert.Contains(node.Children, c => c.Name == ".gitignore");
+        Assert.DoesNotContain(node.Children, c => c.Name == "$Recycle.Bin");
+    }
+
+    [Fact]
+    public void GitStatusBadge_MapsGitFileStatus()
+    {
+        var node = new FileNodeViewModel(
+            @"C:\root\app.cs",
+            false,
+            _fileSystemService.Object,
+            gitStatusProvider: _ => FastEdit.Models.GitFileStatus.Modified);
+
+        Assert.Equal("M", node.GitStatusBadge);
+        Assert.NotNull(node.GitStatusColor);
+    }
 }

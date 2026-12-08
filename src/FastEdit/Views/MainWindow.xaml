@@ -65,14 +65,14 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Title Bar Row: Icon + Tabs + New Tab + drag area + caption buttons -->
+        <!-- Title Bar Row: Icon + Scrollable Tabs + New Tab + Tab Switcher + drag area + caption buttons -->
         <Grid Grid.Row="0" Background="{DynamicResource TabBackgroundBrush}"
               x:Name="TitleBarGrid" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
 
@@ -80,76 +80,91 @@
             <Image Grid.Column="0" x:Name="AppIcon" Width="24" Height="24" Margin="8,4,6,4"
                    VerticalAlignment="Center" MouseLeftButtonDown="AppIcon_MouseLeftButtonDown"/>
 
-            <!-- Tab Strip -->
-            <ItemsControl Grid.Column="1" x:Name="TabStrip"
-                          ItemsSource="{Binding Tabs}" VerticalAlignment="Stretch">
-                <ItemsControl.ItemsPanel>
-                    <ItemsPanelTemplate>
-                        <StackPanel Orientation="Horizontal"/>
-                    </ItemsPanelTemplate>
-                </ItemsControl.ItemsPanel>
-                <ItemsControl.ItemTemplate>
-                    <DataTemplate>
-                        <Border x:Name="TabBorder"
-                                Background="Transparent"
-                                BorderThickness="1,1,1,0"
-                                BorderBrush="Transparent"
-                                CornerRadius="8,8,0,0"
-                                Margin="2,3,0,0"
-                                Padding="12,6"
-                                Cursor="Hand"
-                                SnapsToDevicePixels="True"
-                                MouseLeftButtonDown="TabHeader_MouseLeftButtonDown"
-                                MouseRightButtonUp="TabHeader_MouseRightButtonUp"
-                                MouseMove="TabHeader_MouseMove"
-                                AllowDrop="True"
-                                DragOver="TabHeader_DragOver"
-                                DragLeave="TabHeader_DragLeave"
-                                Drop="TabHeader_Drop"
-                                Tag="{Binding}">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="{Binding FileName, Converter={StaticResource FileNameToIconConverter}}"
-                                           FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"
-                                           Margin="0,0,4,0" VerticalAlignment="Center"
-                                           Foreground="{DynamicResource TabForegroundBrush}"/>
-                                <TextBlock Text="{Binding FileName}" Margin="0,0,8,0"
-                                           AutomationProperties.AutomationId="TabTitle"
-                                           Foreground="{DynamicResource TabForegroundBrush}"
-                                           VerticalAlignment="Center" FontSize="12"/>
-                                <TextBlock Text="●" Visibility="{Binding IsModified, Converter={StaticResource BoolToVisibilityConverter}}"
-                                           Foreground="{DynamicResource AccentBrush}" FontSize="8"
-                                           VerticalAlignment="Center" Margin="0,0,4,0"/>
-                                <Button Content="✕" Tag="{Binding}"
-                                        Click="TabClose_Click"
-                                        Background="Transparent"
-                                        Foreground="{DynamicResource TabForegroundBrush}"
-                                        FontSize="10" Padding="4,0" Margin="0"
-                                        VerticalAlignment="Center" Focusable="False"
-                                        BorderThickness="0" Cursor="Hand"/>
-                            </StackPanel>
-                        </Border>
-                        <DataTemplate.Triggers>
-                            <DataTrigger Value="True">
-                                <DataTrigger.Binding>
-                                    <MultiBinding Converter="{StaticResource EqualityConverter}">
-                                        <Binding/>
-                                        <Binding Path="DataContext.SelectedTab" RelativeSource="{RelativeSource AncestorType=Window}"/>
-                                    </MultiBinding>
-                                </DataTrigger.Binding>
-                                <Setter TargetName="TabBorder" Property="Background" Value="{DynamicResource TabActiveBackgroundBrush}"/>
-                                <Setter TargetName="TabBorder" Property="BorderBrush" Value="{DynamicResource TabBorderBrush}"/>
-                            </DataTrigger>
-                        </DataTemplate.Triggers>
-                    </DataTemplate>
-                </ItemsControl.ItemTemplate>
-            </ItemsControl>
+            <!-- Scrollable Tab Strip (never pushes caption buttons off-screen) -->
+            <ScrollViewer Grid.Column="1" x:Name="TabStripScrollViewer"
+                          HorizontalScrollBarVisibility="Hidden"
+                          VerticalScrollBarVisibility="Disabled"
+                          PreviewMouseWheel="TabStripScrollViewer_PreviewMouseWheel">
+                <ItemsControl x:Name="TabStrip"
+                              ItemsSource="{Binding Tabs}" VerticalAlignment="Stretch">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <StackPanel Orientation="Horizontal"/>
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border x:Name="TabBorder"
+                                    Background="Transparent"
+                                    BorderThickness="1,1,1,0"
+                                    BorderBrush="Transparent"
+                                    CornerRadius="8,8,0,0"
+                                    Margin="2,3,0,0"
+                                    Padding="12,6"
+                                    Cursor="Hand"
+                                    SnapsToDevicePixels="True"
+                                    MouseLeftButtonDown="TabHeader_MouseLeftButtonDown"
+                                    MouseDown="TabHeader_MouseDown"
+                                    MouseRightButtonUp="TabHeader_MouseRightButtonUp"
+                                    MouseMove="TabHeader_MouseMove"
+                                    AllowDrop="True"
+                                    DragOver="TabHeader_DragOver"
+                                    DragLeave="TabHeader_DragLeave"
+                                    Drop="TabHeader_Drop"
+                                    ToolTip="{Binding FilePath}"
+                                    Tag="{Binding}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="{Binding FileName, Converter={StaticResource FileNameToIconConverter}}"
+                                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"
+                                               Margin="0,0,4,0" VerticalAlignment="Center"
+                                               Foreground="{DynamicResource TabForegroundBrush}"/>
+                                    <TextBlock Text="{Binding FileName}" Margin="0,0,8,0"
+                                               AutomationProperties.AutomationId="TabTitle"
+                                               Foreground="{DynamicResource TabForegroundBrush}"
+                                               VerticalAlignment="Center" FontSize="12"/>
+                                    <TextBlock Text="●" Visibility="{Binding IsModified, Converter={StaticResource BoolToVisibilityConverter}}"
+                                               Foreground="{DynamicResource AccentBrush}" FontSize="8"
+                                               VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                    <Button Content="✕" Tag="{Binding}"
+                                            Click="TabClose_Click"
+                                            Background="Transparent"
+                                            Foreground="{DynamicResource TabForegroundBrush}"
+                                            FontSize="10" Padding="4,0" Margin="0"
+                                            VerticalAlignment="Center" Focusable="False"
+                                            BorderThickness="0" Cursor="Hand"/>
+                                </StackPanel>
+                            </Border>
+                            <DataTemplate.Triggers>
+                                <DataTrigger Value="True">
+                                    <DataTrigger.Binding>
+                                        <MultiBinding Converter="{StaticResource EqualityConverter}">
+                                            <Binding/>
+                                            <Binding Path="DataContext.SelectedTab" RelativeSource="{RelativeSource AncestorType=Window}"/>
+                                        </MultiBinding>
+                                    </DataTrigger.Binding>
+                                    <Setter TargetName="TabBorder" Property="Background" Value="{DynamicResource TabActiveBackgroundBrush}"/>
+                                    <Setter TargetName="TabBorder" Property="BorderBrush" Value="{DynamicResource TabBorderBrush}"/>
+                                </DataTrigger>
+                            </DataTemplate.Triggers>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
 
-            <!-- New Tab Button (inline after tabs) -->
+            <!-- New Tab Button -->
             <Button Grid.Column="2" Command="{Binding NewFileCommand}"
                     Background="Transparent" Foreground="{DynamicResource TabForegroundBrush}"
                     Padding="10,6" Margin="0" VerticalAlignment="Center" Focusable="False"
                     BorderThickness="0" Cursor="Hand" ToolTip="New Tab (Ctrl+N)">
                 <TextBlock Text="&#xE710;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"/>
+            </Button>
+
+            <!-- Open Tabs Overflow Dropdown -->
+            <Button Grid.Column="3" Click="OpenTabsDropdown_Click"
+                    Background="Transparent" Foreground="{DynamicResource TabForegroundBrush}"
+                    Padding="8,6" Margin="0,0,4,0" VerticalAlignment="Center" Focusable="False"
+                    BorderThickness="0" Cursor="Hand" ToolTip="Switch Open Tab">
+                <TextBlock Text="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10"/>
             </Button>
 
             <!-- Window Control Buttons (right-aligned) -->
@@ -395,13 +410,29 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <TextBlock Text="EXPLORER"
                                    Foreground="{DynamicResource WindowForegroundBrush}"
                                    FontSize="11"
                                    FontWeight="SemiBold"
                                    VerticalAlignment="Center"/>
-                        <Button Grid.Column="1" Click="ToggleExplorer_Click"
+                        <Button Grid.Column="1" Command="{Binding FileTree.ToggleHiddenFilesCommand}"
+                                Background="Transparent" BorderThickness="0"
+                                Foreground="{DynamicResource TabForegroundBrush}"
+                                Padding="4,2" Cursor="Hand" Focusable="False"
+                                ToolTip="Toggle Hidden Files (.gitignore, .env, .github)">
+                            <TextBlock Text="&#xE7B3;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"/>
+                        </Button>
+                        <Button Grid.Column="2" Command="{Binding FileTree.RefreshTreeCommand}"
+                                Background="Transparent" BorderThickness="0"
+                                Foreground="{DynamicResource TabForegroundBrush}"
+                                Padding="4,2" Cursor="Hand" Focusable="False"
+                                ToolTip="Refresh Explorer">
+                            <TextBlock Text="&#xE72C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"/>
+                        </Button>
+                        <Button Grid.Column="3" Click="ToggleExplorer_Click"
                                 Background="Transparent" BorderThickness="0"
                                 Foreground="{DynamicResource TabForegroundBrush}"
                                 Padding="4,2" Cursor="Hand" Focusable="False"
@@ -417,7 +448,9 @@
                               Background="{DynamicResource TreeViewBackgroundBrush}"
                               VirtualizingPanel.IsVirtualizing="True"
                               VirtualizingPanel.VirtualizationMode="Recycling"
-                              MouseDoubleClick="FileTreeView_MouseDoubleClick">
+                              MouseDoubleClick="FileTreeView_MouseDoubleClick"
+                              PreviewMouseRightButtonDown="FileTreeView_PreviewMouseRightButtonDown"
+                              MouseRightButtonUp="FileTreeView_MouseRightButtonUp">
                         <TreeView.ItemTemplate>
                             <HierarchicalDataTemplate ItemsSource="{Binding Children}">
                                 <StackPanel Orientation="Horizontal" Margin="2">
@@ -438,6 +471,16 @@
                                     <TextBlock Text="{Binding Name}"
                                                Foreground="{DynamicResource WindowForegroundBrush}"
                                                VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding GitStatusBadge}"
+                                               Margin="6,0,0,0" FontSize="10" FontWeight="SemiBold"
+                                               VerticalAlignment="Center"
+                                               Visibility="{Binding GitStatusBadge, Converter={StaticResource NullToCollapsedConverter}}">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Foreground" Value="{Binding GitStatusColor, Converter={StaticResource StringToBrushConverter}}"/>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
                                 </StackPanel>
                             </HierarchicalDataTemplate>
                         </TreeView.ItemTemplate>
@@ -609,11 +652,20 @@
                                FontSize="11" VerticalAlignment="Center"
                                Visibility="{Binding GitBranch, Converter={StaticResource NullToCollapsedConverter}}"
                                ToolTip="Git branch"/>
-                    <TextBlock Text="{Binding SelectedTab.SyntaxLanguage}" Foreground="{DynamicResource StatusBarForegroundBrush}" Margin="0,0,16,0"/>
+                    <TextBlock Text="{Binding SelectedTab.SyntaxLanguage, TargetNullValue='Plain Text', FallbackValue='Plain Text'}"
+                               Foreground="{DynamicResource StatusBarForegroundBrush}" Margin="0,0,16,0"
+                               Cursor="Hand" ToolTip="Click to select syntax highlighting"
+                               MouseLeftButtonUp="SyntaxLanguageStatus_Click"
+                               Visibility="{Binding SelectedTab, Converter={StaticResource NullToCollapsedConverter}}"/>
                     <TextBlock Text="{Binding LineEnding}" Foreground="{DynamicResource StatusBarForegroundBrush}" Margin="0,0,16,0"
-                               ToolTip="Line ending type"/>
-                    <TextBlock Text="{Binding SelectedTab.Encoding}" Foreground="{DynamicResource StatusBarForegroundBrush}" Margin="0,0,16,0"/>
-                    <TextBlock Text="{Binding SelectedTab.IndentInfo}" Foreground="{DynamicResource StatusBarForegroundBrush}" Margin="0,0,16,0"/>
+                               Cursor="Hand" ToolTip="Click to convert line endings"
+                               MouseLeftButtonUp="LineEndingStatus_Click"/>
+                    <TextBlock Text="{Binding SelectedTab.Encoding}" Foreground="{DynamicResource StatusBarForegroundBrush}" Margin="0,0,16,0"
+                               Cursor="Hand" ToolTip="Click to reopen with another encoding"
+                               MouseLeftButtonUp="EncodingStatus_Click"/>
+                    <TextBlock Text="{Binding SelectedTab.IndentInfo}" Foreground="{DynamicResource StatusBarForegroundBrush}" Margin="0,0,16,0"
+                               Cursor="Hand" ToolTip="Click to change indentation"
+                               MouseLeftButtonUp="IndentStatus_Click"/>
                     <Button Content="{Binding SelectedTab.Mode, Converter={StaticResource FileOpenModeToDisplayConverter}}"
                             AutomationProperties.AutomationId="EditorMode"
                             Command="{Binding SelectedTab.ToggleModeCommand}"
@@ -627,7 +679,9 @@
                             Cursor="Hand"
                             Visibility="{Binding SelectedTab, Converter={StaticResource NullToCollapsedConverter}}"/>
                     <TextBlock Text="{Binding CurrentThemeName}" Foreground="{DynamicResource StatusBarForegroundBrush}"
-                               AutomationProperties.AutomationId="ThemeStatus"/>
+                               AutomationProperties.AutomationId="ThemeStatus"
+                               Cursor="Hand" ToolTip="Click to switch theme"
+                               MouseLeftButtonUp="ThemeStatus_Click"/>
                 </StackPanel>
             </StatusBarItem>
         </StatusBar>

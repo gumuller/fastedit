@@ -191,20 +191,57 @@ public partial class MainWindow : FluentWindow
     private void BuildCommandRegistry()
     {
         if (_viewModel == null) return;
-        _commandRegistry = MainWindowCommandRegistryFactory.Create(_viewModel);
+        _commandRegistry = MainWindowCommandRegistryFactory.Create(_viewModel, _keyBindingService.GetBindings());
+    }
+
+    internal void HandleExternalLaunchArguments(IReadOnlyList<string> rawArgs)
+    {
+        var parsed = StartupArgumentsParser.Parse(rawArgs);
+        _ = Dispatcher.InvokeAsync(async () =>
+        {
+            if (WindowState == WindowState.Minimized)
+                WindowState = WindowState.Normal;
+            Activate();
+            Topmost = true;
+            Topmost = false;
+            Focus();
+
+            if (_viewModel == null) return;
+
+            foreach (var dir in parsed.Directories)
+            {
+                _viewModel.FileTree.SetRootFolderCommand.Execute(dir);
+                await CommandRunner.SetWorkingDirectoryAsync(dir);
+            }
+
+            foreach (var file in parsed.ExistingFiles)
+                await _viewModel.OpenFileCommand.ExecuteAsync(file);
+
+            foreach (var newFile in parsed.NewFiles)
+                _viewModel.OpenNewFileAtPath(newFile);
+        });
     }
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        // Restore window position and size
+        // Restore window position and size clamped to active monitor bounds
         var settings = _settingsService;
-        if (!double.IsNaN(settings.WindowLeft) && !double.IsNaN(settings.WindowTop))
+        var clamped = WindowBoundsClamper.Clamp(
+            settings.WindowLeft,
+            settings.WindowTop,
+            settings.WindowWidth,
+            settings.WindowHeight,
+            SystemParameters.VirtualScreenLeft,
+            SystemParameters.VirtualScreenTop,
+            SystemParameters.VirtualScreenWidth,
+            SystemParameters.VirtualScreenHeight);
+        if (!double.IsNaN(clamped.Left) && !double.IsNaN(clamped.Top))
         {
-            Left = settings.WindowLeft;
-            Top = settings.WindowTop;
+            Left = clamped.Left;
+            Top = clamped.Top;
         }
-        if (settings.WindowWidth > 0) Width = settings.WindowWidth;
-        if (settings.WindowHeight > 0) Height = settings.WindowHeight;
+        Width = clamped.Width;
+        Height = clamped.Height;
         if (settings.WindowMaximized)
         {
             WindowState = WindowState.Maximized;
@@ -228,6 +265,19 @@ public partial class MainWindow : FluentWindow
 
             Trace.TraceWarning("Main window startup was incomplete: {0}", issue.Exception);
             MainViewModel.StatusText = issue.Message;
+        }
+
+        // Handle startup directories and new-file paths
+        if (_viewModel != null)
+        {
+            foreach (var dir in App.StartupArgs.Directories)
+            {
+                _viewModel.FileTree.SetRootFolderCommand.Execute(dir);
+                await CommandRunner.SetWorkingDirectoryAsync(dir);
+            }
+
+            foreach (var newFile in App.StartupArgs.NewFiles)
+                _viewModel.OpenNewFileAtPath(newFile);
         }
 
         // Apply custom key bindings
@@ -489,6 +539,7 @@ public partial class MainWindow : FluentWindow
         if (dialog.ShowDialog() == true && dialog.ShortcutsChanged)
         {
             ApplyKeyBindings();
+            BuildCommandRegistry();
         }
     }
 
@@ -546,6 +597,7 @@ public partial class MainWindow : FluentWindow
     // --- Command Palette ---
     private void OnCommandPaletteRequested()
     {
+        BuildCommandRegistry();
         if (_commandRegistry == null) return;
 
         var palette = new CommandPaletteWindow(_commandRegistry)
@@ -601,9 +653,10 @@ public partial class MainWindow : FluentWindow
     // --- Find in Files ---
     private void OnFindInFilesRequested()
     {
-        if (_findInFilesVm != null)
+        if (_findInFilesVm != null && _viewModel != null)
         {
-            _findInFilesVm.FolderPath = _viewModel?.FileTree.RootPath;
+            _findInFilesVm.FolderPath = _viewModel.FileTree.RootPath;
+            _findInFilesVm.RootFolders = _viewModel.FileTree.RootPaths.ToList();
         }
         FindInFilesPanel.Visibility = Visibility.Visible;
         FindInFilesPanel.FocusSearch();
@@ -614,13 +667,12 @@ public partial class MainWindow : FluentWindow
         if (_viewModel == null) return;
         await _viewModel.OpenFileCommand.ExecuteAsync(result.filePath);
 
-        // Give UI time to load the tab
-        await System.Threading.Tasks.Task.Delay(100);
-        Dispatcher.Invoke(() =>
+        // Wait deterministically for WPF layout to bind the tab before navigating
+        await Dispatcher.InvokeAsync(() =>
         {
             var editorHost = FindActiveEditorHost();
             editorHost?.GoToLine(result.line);
-        });
+        }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     // --- Terminal row visibility ---
@@ -752,6 +804,29 @@ public partial class MainWindow : FluentWindow
         {
             _viewModel.IsZenMode = false;
             e.Handled = true;
+            return;
+        }
+
+        if (_viewModel == null) return;
+
+        if (e.Key == Key.Tab && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
+                _viewModel.SelectPreviousTab();
+            else
+                _viewModel.SelectNextTab();
+            e.Handled = true;
+            return;
+        }
+
+        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key >= Key.D1 && e.Key <= Key.D9)
+        {
+            var index = e.Key - Key.D1;
+            if (index < _viewModel.Tabs.Count)
+            {
+                _viewModel.SelectTabByIndex(index);
+                e.Handled = true;
+            }
         }
     }
 
@@ -905,6 +980,48 @@ public partial class MainWindow : FluentWindow
         SystemCommands.ShowSystemMenu(this, PointToScreen(new Point(0, TitleBarGrid.ActualHeight)));
     }
 
+    private void TabStripScrollViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (TabStripScrollViewer == null) return;
+        TabStripScrollViewer.ScrollToHorizontalOffset(TabStripScrollViewer.HorizontalOffset - e.Delta * 0.5);
+        e.Handled = true;
+    }
+
+    private void OpenTabsDropdown_Click(object sender, RoutedEventArgs e)
+    {
+        if (_viewModel == null || _viewModel.Tabs.Count == 0 || sender is not FrameworkElement button)
+            return;
+
+        var menu = new ContextMenu();
+        foreach (var tab in _viewModel.Tabs)
+        {
+            var label = tab.IsModified ? $"● {tab.FileName}" : tab.FileName;
+            var item = new System.Windows.Controls.MenuItem
+            {
+                Header = label,
+                IsChecked = ReferenceEquals(tab, _viewModel.SelectedTab)
+            };
+            var captured = tab;
+            item.Click += (_, _) => _viewModel.SelectedTab = captured;
+            menu.Items.Add(item);
+        }
+
+        button.ContextMenu = menu;
+        menu.PlacementTarget = button;
+        menu.IsOpen = true;
+    }
+
+    private void TabHeader_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Middle &&
+            sender is FrameworkElement fe &&
+            fe.Tag is EditorTabViewModel tab)
+        {
+            _viewModel?.CloseTabCommand.Execute(tab);
+            e.Handled = true;
+        }
+    }
+
     private void TabHeader_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (sender is FrameworkElement fe && fe.Tag is EditorTabViewModel tab && _viewModel != null)
@@ -921,6 +1038,51 @@ public partial class MainWindow : FluentWindow
         if (sender is FrameworkElement fe && fe.Tag is EditorTabViewModel tab && _viewModel != null)
         {
             var contextMenu = new ContextMenu();
+
+            var closeTabItem = new System.Windows.Controls.MenuItem { Header = "Close" };
+            closeTabItem.Click += (_, _) => _viewModel.CloseTabCommand.Execute(tab);
+            contextMenu.Items.Add(closeTabItem);
+
+            var closeOthersItem = new System.Windows.Controls.MenuItem { Header = "Close Others", IsEnabled = _viewModel.Tabs.Count > 1 };
+            closeOthersItem.Click += async (_, _) => await _viewModel.CloseOtherTabsAsync(tab);
+            contextMenu.Items.Add(closeOthersItem);
+
+            var closeAllItem = new System.Windows.Controls.MenuItem { Header = "Close All" };
+            closeAllItem.Click += async (_, _) => await _viewModel.CloseAllTabsAsync();
+            contextMenu.Items.Add(closeAllItem);
+
+            contextMenu.Items.Add(new Separator());
+
+            var hasPath = !string.IsNullOrEmpty(tab.FilePath);
+            var copyPathItem = new System.Windows.Controls.MenuItem { Header = "Copy Full Path", IsEnabled = hasPath };
+            copyPathItem.Click += (_, _) =>
+            {
+                try { Clipboard.SetText(tab.FilePath); _viewModel.StatusText = "Copied path to clipboard"; } catch { }
+            };
+            contextMenu.Items.Add(copyPathItem);
+
+            var revealItem = new System.Windows.Controls.MenuItem { Header = "Reveal in Explorer", IsEnabled = hasPath && System.IO.File.Exists(tab.FilePath) };
+            revealItem.Click += (_, _) =>
+            {
+                try { Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{tab.FilePath}\"") { UseShellExecute = true }); } catch { }
+            };
+            contextMenu.Items.Add(revealItem);
+
+            if (_viewModel.SelectedTab != null &&
+                !ReferenceEquals(_viewModel.SelectedTab, tab) &&
+                tab.Mode == FileOpenMode.Text &&
+                _viewModel.SelectedTab.Mode == FileOpenMode.Text)
+            {
+                var compareItem = new System.Windows.Controls.MenuItem { Header = "Compare with Active Tab" };
+                compareItem.Click += (_, _) =>
+                {
+                    var textTabs = _viewModel.Tabs.Where(t => t.Mode == FileOpenMode.Text).ToList();
+                    OpenCompareTabsWindow(textTabs, _viewModel.SelectedTab, tab);
+                };
+                contextMenu.Items.Add(compareItem);
+            }
+
+            contextMenu.Items.Add(new Separator());
 
             var splitItem = new System.Windows.Controls.MenuItem { Header = "Open in Split View" };
             splitItem.Click += (_, _) =>
@@ -945,6 +1107,256 @@ public partial class MainWindow : FluentWindow
             contextMenu.IsOpen = true;
             e.Handled = true;
         }
+    }
+
+    // --- File Explorer Context Menu ---
+    private void FileTreeView_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        var item = FindVisualAncestor<System.Windows.Controls.TreeViewItem>(e.OriginalSource as DependencyObject);
+        if (item != null)
+            item.IsSelected = true;
+    }
+
+    private void FileTreeView_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_viewModel == null) return;
+        var node = FileTreeView.SelectedItem as FileNodeViewModel;
+        var menu = new ContextMenu();
+
+        var newFileItem = new System.Windows.Controls.MenuItem { Header = "New File..." };
+        newFileItem.Click += async (_, _) =>
+        {
+            var name = _dialogService.ShowInputDialog("New File", "File name:");
+            if (string.IsNullOrWhiteSpace(name)) return;
+            try
+            {
+                var created = _viewModel.FileTree.CreateNewFile(node, name);
+                if (created != null)
+                    await _viewModel.OpenFileCommand.ExecuteAsync(created);
+                else
+                    _viewModel.StatusText = $"Could not create '{name}' (file may already exist).";
+            }
+            catch (Exception ex) { _viewModel.StatusText = $"Error creating file: {ex.Message}"; }
+        };
+        menu.Items.Add(newFileItem);
+
+        var newFolderItem = new System.Windows.Controls.MenuItem { Header = "New Folder..." };
+        newFolderItem.Click += (_, _) =>
+        {
+            var name = _dialogService.ShowInputDialog("New Folder", "Folder name:");
+            if (string.IsNullOrWhiteSpace(name)) return;
+            try
+            {
+                if (_viewModel.FileTree.CreateNewFolder(node, name) == null)
+                    _viewModel.StatusText = $"Could not create folder '{name}'.";
+            }
+            catch (Exception ex) { _viewModel.StatusText = $"Error creating folder: {ex.Message}"; }
+        };
+        menu.Items.Add(newFolderItem);
+
+        if (node != null && !string.IsNullOrEmpty(node.FullPath))
+        {
+            menu.Items.Add(new Separator());
+
+            var renameItem = new System.Windows.Controls.MenuItem { Header = "Rename..." };
+            renameItem.Click += (_, _) =>
+            {
+                var newName = _dialogService.ShowInputDialog("Rename", "New name:", node.Name);
+                if (string.IsNullOrWhiteSpace(newName)) return;
+                try { _viewModel.FileTree.RenameNode(node, newName); }
+                catch (Exception ex) { _viewModel.StatusText = $"Rename failed: {ex.Message}"; }
+            };
+            menu.Items.Add(renameItem);
+
+            var deleteItem = new System.Windows.Controls.MenuItem { Header = "Delete..." };
+            deleteItem.Click += (_, _) =>
+            {
+                var confirm = _dialogService.ShowMessage(
+                    $"Delete '{node.Name}'?",
+                    "Delete",
+                    DialogButtons.YesNo,
+                    DialogIcon.Warning);
+                if (confirm != Services.Interfaces.DialogResult.Yes) return;
+                try { _viewModel.FileTree.DeleteNode(node); }
+                catch (Exception ex) { _viewModel.StatusText = $"Delete failed: {ex.Message}"; }
+            };
+            menu.Items.Add(deleteItem);
+
+            menu.Items.Add(new Separator());
+
+            var copyPathItem = new System.Windows.Controls.MenuItem { Header = "Copy Full Path" };
+            copyPathItem.Click += (_, _) =>
+            {
+                try { Clipboard.SetText(node.FullPath); _viewModel.StatusText = "Copied path to clipboard"; } catch { }
+            };
+            menu.Items.Add(copyPathItem);
+
+            var revealItem = new System.Windows.Controls.MenuItem { Header = "Reveal in Explorer" };
+            revealItem.Click += (_, _) =>
+            {
+                try
+                {
+                    var args = node.IsDirectory ? $"\"{node.FullPath}\"" : $"/select,\"{node.FullPath}\"";
+                    Process.Start(new ProcessStartInfo("explorer.exe", args) { UseShellExecute = true });
+                }
+                catch { }
+            };
+            menu.Items.Add(revealItem);
+
+            var openTermItem = new System.Windows.Controls.MenuItem { Header = "Open in Terminal" };
+            openTermItem.Click += async (_, _) =>
+            {
+                var targetDir = _viewModel.FileTree.ResolveTargetDirectory(node);
+                if (!string.IsNullOrEmpty(targetDir))
+                {
+                    _viewModel.IsCommandRunnerVisible = true;
+                    await CommandRunner.SetWorkingDirectoryAsync(targetDir);
+                }
+            };
+            menu.Items.Add(openTermItem);
+        }
+
+        menu.Items.Add(new Separator());
+        var refreshItem = new System.Windows.Controls.MenuItem { Header = "Refresh" };
+        refreshItem.Click += (_, _) => _viewModel.FileTree.RefreshTreeCommand.Execute(null);
+        menu.Items.Add(refreshItem);
+
+        FileTreeView.ContextMenu = menu;
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
+    private static T? FindVisualAncestor<T>(DependencyObject? current) where T : DependencyObject
+    {
+        while (current != null)
+        {
+            if (current is T match)
+                return match;
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return null;
+    }
+
+    // --- Clickable Status Bar Pickers ---
+    private void SyntaxLanguageStatus_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (_viewModel?.SelectedTab == null || _viewModel.SelectedTab.Mode != FileOpenMode.Text) return;
+        if (sender is not FrameworkElement anchor) return;
+
+        var menu = new ContextMenu { MaxHeight = 360 };
+        foreach (var lang in SyntaxLanguageResolver.AvailableLanguages)
+        {
+            var display = string.IsNullOrEmpty(lang) ? "Plain Text" : lang;
+            var item = new System.Windows.Controls.MenuItem
+            {
+                Header = display,
+                IsChecked = string.Equals(_viewModel.SelectedTab.SyntaxLanguage ?? "", lang, StringComparison.OrdinalIgnoreCase)
+            };
+            var captured = lang;
+            item.Click += (_, _) => _viewModel.SetSelectedTabSyntaxLanguage(captured);
+            menu.Items.Add(item);
+        }
+
+        anchor.ContextMenu = menu;
+        menu.PlacementTarget = anchor;
+        menu.IsOpen = true;
+    }
+
+    private void LineEndingStatus_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (_viewModel?.SelectedTab == null || _viewModel.SelectedTab.Mode != FileOpenMode.Text) return;
+        if (sender is not FrameworkElement anchor) return;
+
+        var menu = new ContextMenu();
+        foreach (var (label, code) in new[] { ("Windows (CRLF)", "CRLF"), ("Unix (LF)", "LF"), ("Classic Mac (CR)", "CR") })
+        {
+            var item = new System.Windows.Controls.MenuItem
+            {
+                Header = label,
+                IsChecked = string.Equals(_viewModel.LineEnding, code, StringComparison.OrdinalIgnoreCase)
+            };
+            var captured = code;
+            item.Click += (_, _) => _viewModel.ConvertLineEndingsCommand.Execute(captured);
+            menu.Items.Add(item);
+        }
+
+        anchor.ContextMenu = menu;
+        menu.PlacementTarget = anchor;
+        menu.IsOpen = true;
+    }
+
+    private void EncodingStatus_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (_viewModel?.SelectedTab == null || string.IsNullOrEmpty(_viewModel.SelectedTab.FilePath)) return;
+        if (sender is not FrameworkElement anchor) return;
+
+        var menu = new ContextMenu();
+        var encodings = new[]
+        {
+            ("UTF-8", "utf-8"),
+            ("UTF-16 LE", "utf-16"),
+            ("UTF-16 BE", "utf-16BE"),
+            ("ASCII", "us-ascii"),
+            ("ISO 8859-1", "iso-8859-1"),
+            ("Windows 1252", "windows-1252")
+        };
+
+        foreach (var (label, code) in encodings)
+        {
+            var item = new System.Windows.Controls.MenuItem { Header = label };
+            var captured = code;
+            item.Click += (_, _) => _viewModel.ChangeEncodingCommand.Execute(captured);
+            menu.Items.Add(item);
+        }
+
+        anchor.ContextMenu = menu;
+        menu.PlacementTarget = anchor;
+        menu.IsOpen = true;
+    }
+
+    private void IndentStatus_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (_viewModel?.SelectedTab == null || _viewModel.SelectedTab.Mode != FileOpenMode.Text) return;
+        if (sender is not FrameworkElement anchor) return;
+
+        var menu = new ContextMenu();
+        foreach (var size in new[] { 2, 4, 8 })
+        {
+            var item = new System.Windows.Controls.MenuItem { Header = $"Spaces: {size}" };
+            var capturedSize = size;
+            item.Click += (_, _) => _viewModel.SetIndentationPreference(useTabs: false, capturedSize);
+            menu.Items.Add(item);
+        }
+
+        var tabsItem = new System.Windows.Controls.MenuItem { Header = "Tabs" };
+        tabsItem.Click += (_, _) => _viewModel.SetIndentationPreference(useTabs: true, _settingsService.TabSize > 0 ? _settingsService.TabSize : 4);
+        menu.Items.Add(tabsItem);
+
+        anchor.ContextMenu = menu;
+        menu.PlacementTarget = anchor;
+        menu.IsOpen = true;
+    }
+
+    private void ThemeStatus_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (_viewModel == null || sender is not FrameworkElement anchor) return;
+
+        var menu = new ContextMenu();
+        foreach (var theme in _viewModel.AvailableThemes)
+        {
+            var item = new System.Windows.Controls.MenuItem
+            {
+                Header = theme.DisplayName,
+                IsChecked = string.Equals(_viewModel.CurrentThemeName, theme.Name, StringComparison.OrdinalIgnoreCase)
+            };
+            var captured = theme.Name;
+            item.Click += (_, _) => _viewModel.ChangeThemeCommand.Execute(captured);
+            menu.Items.Add(item);
+        }
+
+        anchor.ContextMenu = menu;
+        menu.PlacementTarget = anchor;
+        menu.IsOpen = true;
     }
 
     private Point? _dragStartPoint;

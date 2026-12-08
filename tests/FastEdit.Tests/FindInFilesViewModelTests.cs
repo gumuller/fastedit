@@ -175,6 +175,87 @@ public class FindInFilesViewModelTests
             Times.AtMost(FindInFilesViewModel.ResultLimit / 50));
     }
 
+    [Fact]
+    public async Task SearchCommand_SkipsDefaultExcludedDirsAndExcludeFilterAndSupportsWholeWord()
+    {
+        var gitFile = Path.Combine(Root, ".git", "config");
+        var binFile = Path.Combine(Root, "bin", "out.txt");
+        var excludedFile = Path.Combine(Root, "app.min.js");
+        var srcFile = Path.Combine(Root, "src", "app.js");
+        SetupFiles("*.*", gitFile, binFile, excludedFile, srcFile);
+        SetupTextFile(gitFile, "cat");
+        SetupTextFile(binFile, "cat");
+        SetupTextFile(excludedFile, "cat");
+        SetupTextFile(srcFile, "scatter", "the cat sat");
+
+        var sut = CreateSut("cat", "*.*");
+        sut.ExcludeFilter = "*.min.js";
+        sut.WholeWord = true;
+
+        await sut.SearchCommand.ExecuteAsync(null);
+
+        var match = Assert.Single(sut.Results);
+        Assert.Equal(srcFile, match.FilePath);
+        Assert.Equal(2, match.LineNumber);
+    }
+
+    [Fact]
+    public async Task SearchCommand_Utf16BomFile_IsNotSkippedAsBinary()
+    {
+        var utf16File = Path.Combine(Root, "unicode.txt");
+        SetupFiles("*.txt", utf16File);
+        var utf16Bytes = System.Text.Encoding.Unicode.GetPreamble()
+            .Concat(System.Text.Encoding.Unicode.GetBytes("needle in utf16"))
+            .ToArray();
+        _fileSystemService.Setup(x => x.OpenRead(utf16File))
+            .Returns(() => new MemoryStream(utf16Bytes));
+        _fileSystemService.Setup(x => x.ReadLines(utf16File))
+            .Returns(["needle in utf16"]);
+
+        var sut = CreateSut("needle", "*.txt");
+
+        await sut.SearchCommand.ExecuteAsync(null);
+
+        Assert.Single(sut.Results);
+    }
+
+    [Fact]
+    public async Task SearchCommand_MultiRootFolders_SearchesAllWorkspaceRoots()
+    {
+        var root2 = @"C:\repo2";
+        var file1 = Path.Combine(Root, "a.txt");
+        var file2 = Path.Combine(root2, "b.txt");
+        _fileSystemService.Setup(x => x.DirectoryExists(root2)).Returns(true);
+        _fileSystemService.Setup(x => x.EnumerateFiles(Root, "*.txt", true)).Returns([file1]);
+        _fileSystemService.Setup(x => x.EnumerateFiles(root2, "*.txt", true)).Returns([file2]);
+        SetupTextFile(file1, "needle 1");
+        SetupTextFile(file2, "needle 2");
+
+        var sut = CreateSut("needle", "*.txt");
+        sut.RootFolders = [Root, root2];
+
+        await sut.SearchCommand.ExecuteAsync(null);
+
+        Assert.Equal(2, sut.Results.Count);
+    }
+
+    [Fact]
+    public async Task ReplaceInFilesCommand_ReplacesMatchesAcrossFilesAtomically()
+    {
+        var file = Path.Combine(Root, "doc.txt");
+        SetupFiles("*.txt", file);
+        SetupTextFile(file, "foo bar foo");
+        _fileSystemService.Setup(x => x.ReadAllText(file)).Returns("foo bar foo");
+
+        var sut = CreateSut("foo", "*.txt");
+        sut.ReplacePattern = "baz";
+
+        await sut.ReplaceInFilesCommand.ExecuteAsync(null);
+
+        _fileSystemService.Verify(x => x.WriteAllTextAtomic(file, "baz bar baz"), Times.Once);
+        Assert.Contains("Replaced 2", sut.StatusText);
+    }
+
     private FindInFilesViewModel CreateSut(string pattern, string filter) => new(_fileSystemService.Object, _dispatcherService.Object)
     {
         FolderPath = Root,

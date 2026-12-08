@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using CommunityToolkit.Mvvm.ComponentModel;
+using FastEdit.Models;
 using FastEdit.Services.Interfaces;
 
 namespace FastEdit.ViewModels;
@@ -9,6 +10,8 @@ namespace FastEdit.ViewModels;
 public partial class FileNodeViewModel : ObservableObject
 {
     private readonly IFileSystemService _fileSystemService;
+    private readonly Func<bool> _showHiddenFilesProvider;
+    private readonly Func<string, GitFileStatus>? _gitStatusProvider;
 
     [ObservableProperty]
     private string _name = string.Empty;
@@ -26,6 +29,9 @@ public partial class FileNodeViewModel : ObservableObject
     private bool _isLoaded;
 
     [ObservableProperty]
+    private GitFileStatus _gitStatus = GitFileStatus.Unmodified;
+
+    [ObservableProperty]
     private ObservableCollection<FileNodeViewModel> _children = new();
 
     public ObservableCollection<string> LoadErrors { get; } = new();
@@ -34,19 +40,109 @@ public partial class FileNodeViewModel : ObservableObject
 
     public string? IconColor => IsDirectory ? null : Helpers.FileIconHelper.GetIconColor(Name);
 
-    public FileNodeViewModel(string path, bool isDirectory, IFileSystemService fileSystemService)
+    public string GitStatusBadge => GitStatus switch
+    {
+        GitFileStatus.Modified => "M",
+        GitFileStatus.Added => "A",
+        GitFileStatus.Untracked => "U",
+        GitFileStatus.Deleted => "D",
+        GitFileStatus.Renamed => "R",
+        _ => string.Empty
+    };
+
+    public string? GitStatusColor => GitStatus switch
+    {
+        GitFileStatus.Modified => "#E2C08D",
+        GitFileStatus.Added => "#73C991",
+        GitFileStatus.Untracked => "#73C991",
+        GitFileStatus.Deleted => "#F14C4C",
+        GitFileStatus.Renamed => "#4EC9B0",
+        _ => null
+    };
+
+    partial void OnGitStatusChanged(GitFileStatus value)
+    {
+        OnPropertyChanged(nameof(GitStatusBadge));
+        OnPropertyChanged(nameof(GitStatusColor));
+    }
+
+    public FileNodeViewModel(
+        string path,
+        bool isDirectory,
+        IFileSystemService fileSystemService,
+        Func<bool>? showHiddenFilesProvider = null,
+        Func<string, GitFileStatus>? gitStatusProvider = null)
     {
         _fileSystemService = fileSystemService ?? throw new ArgumentNullException(nameof(fileSystemService));
+        _showHiddenFilesProvider = showHiddenFilesProvider ?? (() => false);
+        _gitStatusProvider = gitStatusProvider;
         FullPath = path;
         Name = Path.GetFileName(path);
         if (string.IsNullOrEmpty(Name))
             Name = path;
 
         IsDirectory = isDirectory;
+        if (!isDirectory && !string.IsNullOrEmpty(path) && _gitStatusProvider != null)
+            GitStatus = _gitStatusProvider(path);
 
         if (isDirectory)
         {
             Children.Add(new FileNodeViewModel("", false, fileSystemService) { Name = "Loading..." });
+        }
+    }
+
+    public void Refresh()
+    {
+        if (!IsDirectory) return;
+
+        var expandedPaths = CollectExpandedPaths();
+        IsLoaded = false;
+        LoadChildren();
+        RestoreExpandedPaths(expandedPaths);
+    }
+
+    public void ApplyGitStatuses(Func<string, GitFileStatus> statusProvider)
+    {
+        if (!IsDirectory && !string.IsNullOrEmpty(FullPath))
+            GitStatus = statusProvider(FullPath);
+
+        foreach (var child in Children)
+        {
+            if (!string.IsNullOrEmpty(child.FullPath))
+                child.ApplyGitStatuses(statusProvider);
+        }
+    }
+
+    private HashSet<string> CollectExpandedPaths()
+    {
+        var expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CollectExpandedPaths(this, expanded);
+        return expanded;
+    }
+
+    private static void CollectExpandedPaths(FileNodeViewModel node, HashSet<string> expanded)
+    {
+        foreach (var child in node.Children)
+        {
+            if (child.IsDirectory && child.IsExpanded && !string.IsNullOrEmpty(child.FullPath))
+            {
+                expanded.Add(child.FullPath);
+                CollectExpandedPaths(child, expanded);
+            }
+        }
+    }
+
+    private void RestoreExpandedPaths(HashSet<string> expandedPaths)
+    {
+        if (expandedPaths.Count == 0) return;
+
+        foreach (var child in Children)
+        {
+            if (child.IsDirectory && expandedPaths.Contains(child.FullPath))
+            {
+                child.IsExpanded = true;
+                child.RestoreExpandedPaths(expandedPaths);
+            }
         }
     }
 
@@ -104,10 +200,15 @@ public partial class FileNodeViewModel : ObservableObject
         try
         {
             var name = Path.GetFileName(path);
-            if (ShouldSkip(name, isDirectory))
+            if (ShouldSkip(name, isDirectory, _showHiddenFilesProvider()))
                 return;
 
-            Children.Add(new FileNodeViewModel(path, isDirectory, _fileSystemService));
+            Children.Add(new FileNodeViewModel(
+                path,
+                isDirectory,
+                _fileSystemService,
+                _showHiddenFilesProvider,
+                _gitStatusProvider));
         }
         catch (Exception ex)
         {
@@ -115,11 +216,18 @@ public partial class FileNodeViewModel : ObservableObject
         }
     }
 
-    private static bool ShouldSkip(string name, bool isDirectory)
+    private static bool ShouldSkip(string name, bool isDirectory, bool showHiddenFiles)
     {
-        return string.IsNullOrEmpty(name)
-            || name.StartsWith('.')
-            || (isDirectory && name.StartsWith('$'));
+        if (string.IsNullOrEmpty(name))
+            return true;
+
+        if (isDirectory && name.StartsWith('$'))
+            return true;
+
+        if (!showHiddenFiles && name.StartsWith('.'))
+            return true;
+
+        return false;
     }
 
     private void RecordLoadError(string message)

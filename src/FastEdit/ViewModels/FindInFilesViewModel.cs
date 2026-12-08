@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Security;
+using System.Text;
 using System.Text.RegularExpressions;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -14,31 +15,51 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
     /// Maximum results retained in the UI collection for one search.
     /// </summary>
     public const int ResultLimit = 5_000;
+    public const long MaxSearchFileSizeBytes = 20L * 1024 * 1024;
     private const int UiBatchSize = 50;
+
+    private static readonly HashSet<string> DefaultExcludedDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git", ".vs", "bin", "obj", "node_modules", "packages", ".hg", ".svn", "__pycache__"
+    };
 
     private readonly IFileSystemService _fileSystemService;
     private readonly IDispatcherService _dispatcherService;
+    private readonly IDialogService? _dialogService;
     private CancellationTokenSource? _searchCts;
     private int _searchVersion;
     private bool _disposed;
 
-    public FindInFilesViewModel(IFileSystemService fileSystemService, IDispatcherService dispatcherService)
+    public FindInFilesViewModel(
+        IFileSystemService fileSystemService,
+        IDispatcherService dispatcherService,
+        IDialogService? dialogService = null)
     {
         _fileSystemService = fileSystemService;
         _dispatcherService = dispatcherService;
+        _dialogService = dialogService;
     }
 
     [ObservableProperty]
     private string _searchPattern = string.Empty;
 
     [ObservableProperty]
+    private string _replacePattern = string.Empty;
+
+    [ObservableProperty]
     private bool _matchCase;
+
+    [ObservableProperty]
+    private bool _wholeWord;
 
     [ObservableProperty]
     private bool _useRegex;
 
     [ObservableProperty]
     private string _fileFilter = "*.*";
+
+    [ObservableProperty]
+    private string _excludeFilter = string.Empty;
 
     [ObservableProperty]
     private bool _isSearching;
@@ -51,7 +72,49 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
 
     public event EventHandler<(string filePath, int line)>? NavigateToResult;
 
-    public string? FolderPath { get; set; }
+    private string? _folderPath;
+    public string? FolderPath
+    {
+        get => _folderPath;
+        set
+        {
+            if (SetProperty(ref _folderPath, value))
+                OnPropertyChanged(nameof(FolderDisplay));
+        }
+    }
+
+    private IReadOnlyList<string>? _rootFolders;
+    public IReadOnlyList<string>? RootFolders
+    {
+        get => _rootFolders;
+        set
+        {
+            _rootFolders = value;
+            OnPropertyChanged(nameof(FolderDisplay));
+        }
+    }
+
+    public string FolderDisplay
+    {
+        get
+        {
+            var roots = GetEffectiveRoots();
+            if (roots.Count == 0) return "(no folder selected)";
+            return roots.Count == 1 ? roots[0] : $"{roots[0]} (+{roots.Count - 1} more)";
+        }
+    }
+
+    [RelayCommand]
+    private void BrowseFolder()
+    {
+        if (_dialogService == null) return;
+        var chosen = _dialogService.ShowFolderBrowserDialog(FolderPath);
+        if (!string.IsNullOrEmpty(chosen))
+        {
+            FolderPath = chosen;
+            RootFolders = [chosen];
+        }
+    }
 
     [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task SearchAsync()
@@ -103,17 +166,153 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
         }
     }
 
+    [RelayCommand]
+    private async Task ReplaceInFilesAsync()
+    {
+        if (!CanSearch() || IsSearching)
+            return;
+
+        var request = CreateSearchRequest();
+        var replaceText = ReplacePattern ?? string.Empty;
+
+        Regex regex;
+        try
+        {
+            regex = BuildSearchRegex(request);
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"Error: {ex.Message}";
+            return;
+        }
+
+        var candidateFiles = await Task.Run(() => CollectMatchingFilesForReplace(request, regex));
+        if (candidateFiles.Count == 0)
+        {
+            StatusText = "No matches found to replace.";
+            return;
+        }
+
+        if (_dialogService != null)
+        {
+            var confirm = _dialogService.ShowMessage(
+                $"Replace all occurrences of \"{request.SearchPattern}\" with \"{replaceText}\" across {candidateFiles.Count} file(s)?",
+                "Replace in Files",
+                DialogButtons.YesNo,
+                DialogIcon.Warning);
+            if (confirm != DialogResult.Yes)
+                return;
+        }
+
+        IsSearching = true;
+        StatusText = "Replacing...";
+        try
+        {
+            var (filesChanged, totalReplacements) = await Task.Run(() =>
+            {
+                int changed = 0;
+                int replacements = 0;
+                foreach (var file in candidateFiles)
+                {
+                    try
+                    {
+                        var original = _fileSystemService.ReadAllText(file);
+                        var count = 0;
+                        var updated = regex.Replace(original, match =>
+                        {
+                            count++;
+                            return request.UseRegex ? match.Result(replaceText) : replaceText;
+                        });
+                        if (count > 0 && !string.Equals(original, updated, StringComparison.Ordinal))
+                        {
+                            _fileSystemService.WriteAllTextAtomic(file, updated);
+                            changed++;
+                            replacements += count;
+                        }
+                    }
+                    catch (Exception ex) when (IsSkippableFileAccessException(ex))
+                    {
+                    }
+                }
+                return (changed, replacements);
+            });
+
+            StatusText = $"Replaced {totalReplacements:N0} occurrence(s) in {filesChanged:N0} file(s)";
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"Error: {ex.Message}";
+        }
+        finally
+        {
+            IsSearching = false;
+        }
+    }
+
+    private List<string> CollectMatchingFilesForReplace(SearchRequest request, Regex regex)
+    {
+        var files = new List<string>();
+        var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (root, file) in EnumerateCandidateFiles(request))
+        {
+            if (!seenFiles.Add(file))
+                continue;
+            if (ShouldSkipFile(file, root, request))
+                continue;
+
+            try
+            {
+                foreach (var line in _fileSystemService.ReadLines(file))
+                {
+                    if (regex.IsMatch(line))
+                    {
+                        files.Add(file);
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex) when (IsSkippableFileAccessException(ex))
+            {
+            }
+        }
+
+        return files;
+    }
+
+    private IReadOnlyList<string> GetEffectiveRoots()
+    {
+        var roots = new List<string>();
+        if (RootFolders is { Count: > 0 })
+        {
+            foreach (var r in RootFolders)
+            {
+                if (!string.IsNullOrEmpty(r) && _fileSystemService.DirectoryExists(r) &&
+                    !roots.Contains(r, StringComparer.OrdinalIgnoreCase))
+                {
+                    roots.Add(r);
+                }
+            }
+        }
+
+        if (roots.Count == 0 && !string.IsNullOrEmpty(FolderPath) && _fileSystemService.DirectoryExists(FolderPath))
+            roots.Add(FolderPath);
+
+        return roots;
+    }
+
     private bool CanSearch() =>
         !string.IsNullOrEmpty(SearchPattern) &&
-        !string.IsNullOrEmpty(FolderPath) &&
-        _fileSystemService.DirectoryExists(FolderPath);
+        GetEffectiveRoots().Count > 0;
 
     private SearchRequest CreateSearchRequest() => new(
-        FolderPath!,
+        GetEffectiveRoots(),
         SearchPattern,
         MatchCase,
+        WholeWord,
         UseRegex,
-        FileFilter);
+        FileFilter,
+        ExcludeFilter);
 
     private void BeginSearch()
     {
@@ -134,19 +333,22 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
         var matchCount = 0;
         var fileCount = 0;
 
-        foreach (var file in EnumerateCandidateFiles(request))
+        foreach (var (root, file) in EnumerateCandidateFiles(request))
         {
             token.ThrowIfCancellationRequested();
             if (!seenFiles.Add(file))
                 continue;
 
+            if (IsPathExcluded(file, root, request))
+                continue;
+
             fileCount++;
-            if (ShouldSkipFile(file))
+            if (ShouldSkipFile(file, root, request))
                 continue;
 
             if (AddFileMatches(
                     file,
-                    request,
+                    root,
                     matcher,
                     version,
                     searchCts,
@@ -163,12 +365,21 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
         return new SearchSummary(matchCount, fileCount, false);
     }
 
+    private static Regex BuildSearchRegex(SearchRequest request)
+    {
+        var pattern = request.UseRegex ? request.SearchPattern : Regex.Escape(request.SearchPattern);
+        if (request.WholeWord)
+            pattern = $@"\b(?:{pattern})\b";
+
+        var options = (request.MatchCase ? RegexOptions.None : RegexOptions.IgnoreCase) | RegexOptions.Compiled;
+        return new Regex(pattern, options, TimeSpan.FromSeconds(5));
+    }
+
     private Func<string, bool> CreateLineMatcher(SearchRequest request)
     {
-        if (request.UseRegex)
+        if (request.UseRegex || request.WholeWord)
         {
-            var options = request.MatchCase ? RegexOptions.None : RegexOptions.IgnoreCase;
-            var regex = new Regex(request.SearchPattern, options | RegexOptions.Compiled, TimeSpan.FromSeconds(5));
+            var regex = BuildSearchRegex(request);
             return regex.IsMatch;
         }
 
@@ -176,11 +387,74 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
         return line => line.Contains(request.SearchPattern, comparison);
     }
 
-    private IEnumerable<string> EnumerateCandidateFiles(SearchRequest request) =>
-        SplitFileFilters(request.FileFilter)
-            .SelectMany(filter => EnumerateFilesSafely(request.FolderPath, filter));
+    private IEnumerable<(string Root, string File)> EnumerateCandidateFiles(SearchRequest request)
+    {
+        var filters = SplitFileFilters(request.FileFilter);
+        foreach (var root in request.RootFolders)
+        {
+            foreach (var filter in filters)
+            {
+                foreach (var file in EnumerateFilesSafely(root, filter))
+                    yield return (root, file);
+            }
+        }
+    }
 
-    private static IEnumerable<string> SplitFileFilters(string fileFilter)
+    private bool IsPathExcluded(string file, string root, SearchRequest request)
+    {
+        var relative = Path.GetRelativePath(root, file);
+        var segments = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        // Skip noisy build/VCS directories unless it's a single top-level file
+        for (var i = 0; i < segments.Length - 1; i++)
+        {
+            if (DefaultExcludedDirectories.Contains(segments[i]))
+                return true;
+        }
+
+        // User-specified exclude globs (e.g. *.min.js;dist;*.generated.cs)
+        foreach (var pattern in request.ExcludePatterns)
+        {
+            if (MatchesSimpleGlob(relative, pattern) || MatchesSimpleGlob(Path.GetFileName(file), pattern))
+                return true;
+        }
+
+        // Root .gitignore simple patterns
+        foreach (var pattern in request.GetGitIgnorePatterns(root, _fileSystemService))
+        {
+            if (MatchesSimpleGlob(relative, pattern) || MatchesSimpleGlob(Path.GetFileName(file), pattern))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool MatchesSimpleGlob(string path, string pattern)
+    {
+        var normalizedPath = path.Replace('\\', '/');
+        var normalizedPattern = pattern.Replace('\\', '/').Trim();
+        if (string.IsNullOrEmpty(normalizedPattern)) return false;
+
+        // Directory pattern ending in '/'
+        if (normalizedPattern.EndsWith('/'))
+        {
+            var dirToken = normalizedPattern.TrimEnd('/');
+            return normalizedPath.StartsWith(dirToken + "/", StringComparison.OrdinalIgnoreCase) ||
+                   normalizedPath.Contains("/" + dirToken + "/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (!normalizedPattern.Contains('*') && !normalizedPattern.Contains('?'))
+        {
+            return normalizedPath.Equals(normalizedPattern, StringComparison.OrdinalIgnoreCase) ||
+                   normalizedPath.StartsWith(normalizedPattern + "/", StringComparison.OrdinalIgnoreCase) ||
+                   normalizedPath.Contains("/" + normalizedPattern + "/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        var regexPattern = "^" + Regex.Escape(normalizedPattern).Replace(@"\*", ".*").Replace(@"\?", ".") + "$";
+        return Regex.IsMatch(normalizedPath, regexPattern, RegexOptions.IgnoreCase);
+    }
+
+    private static string[] SplitFileFilters(string fileFilter)
     {
         var filters = fileFilter.Split(';', '|', ',')
             .Select(f => f.Trim())
@@ -254,11 +528,14 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
         return false;
     }
 
-    private bool ShouldSkipFile(string file)
+    private bool ShouldSkipFile(string file, string root, SearchRequest request)
     {
         try
         {
             using var checkStream = _fileSystemService.OpenRead(file);
+            if (checkStream.CanSeek && checkStream.Length > MaxSearchFileSizeBytes)
+                return true;
+
             var buffer = new byte[Math.Min(8192, checkStream.Length)];
             var bytesRead = checkStream.Read(buffer, 0, buffer.Length);
             return IsBinary(buffer, bytesRead);
@@ -271,7 +548,7 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
 
     private bool AddFileMatches(
         string file,
-        SearchRequest request,
+        string root,
         Func<string, bool> matcher,
         int version,
         CancellationTokenSource searchCts,
@@ -289,7 +566,7 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
                 if (!matcher(line))
                     continue;
 
-                batch.Add(CreateSearchResult(file, request, line, lineNumber));
+                batch.Add(CreateSearchResult(file, root, line, lineNumber));
                 matchCount++;
                 if (batch.Count >= UiBatchSize)
                     FlushBatch(batch, version, searchCts);
@@ -308,14 +585,14 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
 
     private static SearchResult CreateSearchResult(
         string file,
-        SearchRequest request,
+        string root,
         string line,
         int lineNumber)
     {
         return new SearchResult
         {
             FilePath = file,
-            RelativePath = Path.GetRelativePath(request.FolderPath, file),
+            RelativePath = Path.GetRelativePath(root, file),
             LineNumber = lineNumber,
             LineText = line.TrimStart(),
             FileName = Path.GetFileName(file)
@@ -382,21 +659,101 @@ public partial class FindInFilesViewModel : ObservableObject, IDisposable
 
     private static bool IsBinary(byte[] buffer, int length)
     {
+        if (length >= 2 &&
+            ((buffer[0] == 0xFF && buffer[1] == 0xFE) || (buffer[0] == 0xFE && buffer[1] == 0xFF)))
+        {
+            return false; // UTF-16 BOM text file
+        }
+
+        int nullCount = 0;
         for (int i = 0; i < length; i++)
         {
             byte b = buffer[i];
-            if (b == 0) return true;
-            if (b < 8 && b != 0) return true;
+            if (b == 0) nullCount++;
+            else if (b < 8) return true;
         }
-        return false;
+
+        if (nullCount == 0)
+            return false;
+
+        // Allow BOM-less UTF-16 text files
+        if (length >= 4)
+        {
+            int le = 0, be = 0;
+            for (int i = 0; i < length - 1; i += 2)
+            {
+                if (buffer[i] >= 0x20 && buffer[i] < 0x7F && buffer[i + 1] == 0) le++;
+                if (buffer[i] == 0 && buffer[i + 1] >= 0x20 && buffer[i + 1] < 0x7F) be++;
+            }
+            int pairs = length / 2;
+            if (le > pairs * 0.5 || be > pairs * 0.5)
+                return false;
+        }
+
+        return true;
     }
 
-    private sealed record SearchRequest(
-        string FolderPath,
-        string SearchPattern,
-        bool MatchCase,
-        bool UseRegex,
-        string FileFilter);
+    private sealed class SearchRequest
+    {
+        private readonly Dictionary<string, string[]> _gitIgnoreCache = new(StringComparer.OrdinalIgnoreCase);
+
+        public IReadOnlyList<string> RootFolders { get; }
+        public string SearchPattern { get; }
+        public bool MatchCase { get; }
+        public bool WholeWord { get; }
+        public bool UseRegex { get; }
+        public string FileFilter { get; }
+        public string[] ExcludePatterns { get; }
+
+        public SearchRequest(
+            IReadOnlyList<string> rootFolders,
+            string searchPattern,
+            bool matchCase,
+            bool wholeWord,
+            bool useRegex,
+            string fileFilter,
+            string excludeFilter)
+        {
+            RootFolders = rootFolders;
+            SearchPattern = searchPattern;
+            MatchCase = matchCase;
+            WholeWord = wholeWord;
+            UseRegex = useRegex;
+            FileFilter = fileFilter;
+            ExcludePatterns = string.IsNullOrWhiteSpace(excludeFilter)
+                ? Array.Empty<string>()
+                : excludeFilter.Split(';', '|', ',')
+                    .Select(p => p.Trim())
+                    .Where(p => !string.IsNullOrEmpty(p))
+                    .ToArray();
+        }
+
+        public string[] GetGitIgnorePatterns(string root, IFileSystemService fileSystem)
+        {
+            if (_gitIgnoreCache.TryGetValue(root, out var cached))
+                return cached;
+
+            var gitIgnorePath = Path.Combine(root, ".gitignore");
+            var patterns = Array.Empty<string>();
+            try
+            {
+                if (fileSystem.FileExists(gitIgnorePath))
+                {
+                    patterns = fileSystem.ReadLines(gitIgnorePath)
+                        .Select(l => l.Trim())
+                        .Where(l => !string.IsNullOrEmpty(l) && !l.StartsWith('#') && !l.StartsWith('!'))
+                        .ToArray();
+                }
+            }
+            catch
+            {
+                patterns = Array.Empty<string>();
+            }
+
+            _gitIgnoreCache[root] = patterns;
+            return patterns;
+        }
+    }
 
     public void Dispose()
     {

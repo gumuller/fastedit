@@ -20,6 +20,7 @@ public partial class MainViewModel : ObservableObject
     private readonly IWorkspaceService _workspaceService;
     private readonly DocumentSessionCoordinator _sessionCoordinator;
     private bool _isInitializing = true;
+    private int _gitBranchRequestVersion;
 
     [ObservableProperty]
     private ObservableCollection<EditorTabViewModel> _tabs = new();
@@ -847,6 +848,93 @@ public partial class MainViewModel : ObservableObject
         SelectedTab = tab;
     }
 
+    public void OpenNewFileAtPath(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+        filePath = NormalizeFilePath(filePath);
+
+        var existingTab = Tabs.FirstOrDefault(t =>
+            !string.IsNullOrEmpty(t.FilePath) &&
+            HasSameOpenIdentity(t.FilePath, filePath));
+        if (existingTab != null)
+        {
+            SelectedTab = existingTab;
+            return;
+        }
+
+        var tab = _tabFactory.CreateUntitled();
+        tab.FilePath = filePath;
+        tab.FileName = Path.GetFileName(filePath);
+        tab.SyntaxLanguage = SyntaxLanguageResolver.Resolve(filePath);
+        tab.SetContentBaseline(string.Empty, isModified: false);
+
+        Tabs.Add(tab);
+        SelectedTab = tab;
+        StatusText = $"New file: {tab.FileName}";
+    }
+
+    public void SelectNextTab()
+    {
+        if (Tabs.Count <= 1 || SelectedTab == null) return;
+        var index = Tabs.IndexOf(SelectedTab);
+        SelectedTab = Tabs[(index + 1) % Tabs.Count];
+    }
+
+    public void SelectPreviousTab()
+    {
+        if (Tabs.Count <= 1 || SelectedTab == null) return;
+        var index = Tabs.IndexOf(SelectedTab);
+        SelectedTab = Tabs[(index - 1 + Tabs.Count) % Tabs.Count];
+    }
+
+    public void SelectTabByIndex(int zeroBasedIndex)
+    {
+        if (zeroBasedIndex < 0 || zeroBasedIndex >= Tabs.Count) return;
+        SelectedTab = Tabs[zeroBasedIndex];
+    }
+
+    public async Task CloseOtherTabsAsync(EditorTabViewModel keepTab)
+    {
+        var toClose = Tabs.Where(t => !ReferenceEquals(t, keepTab)).ToList();
+        foreach (var tab in toClose)
+        {
+            var countBefore = Tabs.Count;
+            await CloseTabCoreAsync(tab);
+            if (Tabs.Count == countBefore)
+                break; // user cancelled
+        }
+    }
+
+    public async Task CloseAllTabsAsync()
+    {
+        var toClose = Tabs.ToList();
+        foreach (var tab in toClose)
+        {
+            var countBefore = Tabs.Count;
+            await CloseTabCoreAsync(tab);
+            if (Tabs.Count == countBefore)
+                break; // user cancelled
+        }
+    }
+
+    public void SetSelectedTabSyntaxLanguage(string language)
+    {
+        if (SelectedTab == null || SelectedTab.Mode != FileOpenMode.Text) return;
+        SelectedTab.SyntaxLanguage = language;
+        StatusText = string.IsNullOrEmpty(language)
+            ? "Syntax: Plain Text"
+            : $"Syntax: {language}";
+    }
+
+    public void SetIndentationPreference(bool useTabs, int tabSize)
+    {
+        _settingsService.UseTabs = useTabs;
+        _settingsService.TabSize = tabSize;
+        if (SelectedTab != null && SelectedTab.Mode == FileOpenMode.Text)
+            SelectedTab.IndentInfo = useTabs ? "Tabs" : $"Spaces: {tabSize}";
+        StatusText = useTabs ? "Indentation: Tabs" : $"Indentation: {tabSize} Spaces";
+    }
+
     partial void OnSelectedTabChanged(EditorTabViewModel? oldValue, EditorTabViewModel? newValue)
     {
         if (oldValue != null)
@@ -959,14 +1047,17 @@ public partial class MainViewModel : ObservableObject
 
     private async Task UpdateGitBranchAsync(string? filePath)
     {
+        var version = Interlocked.Increment(ref _gitBranchRequestVersion);
         try
         {
             var branch = await GitHelper.GetBranchNameAsync(filePath);
-            GitBranch = branch ?? "";
+            if (version == Volatile.Read(ref _gitBranchRequestVersion))
+                GitBranch = branch ?? "";
         }
         catch
         {
-            GitBranch = "";
+            if (version == Volatile.Read(ref _gitBranchRequestVersion))
+                GitBranch = "";
         }
     }
 

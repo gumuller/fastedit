@@ -14,14 +14,20 @@ public class MainWindowFactoryTests
     {
         var viewModel = CreateViewModel();
 
-        var registry = MainWindowCommandRegistryFactory.Create(viewModel);
+        var registry = MainWindowCommandRegistryFactory.Create(
+            viewModel,
+            new Dictionary<string, string> { ["Save"] = "Ctrl+Alt+S" });
 
-        Assert.Equal(65, registry.Commands.Count);
+        Assert.True(registry.Commands.Count >= 70);
         Assert.Contains(registry.Commands, c =>
             c.Name == "Save" &&
             c.Category == "File" &&
-            c.ShortcutText == "Ctrl+S" &&
+            c.ShortcutText == "Ctrl+Alt+S" &&
             ReferenceEquals(c.Command, viewModel.SaveCommand));
+        Assert.Contains(registry.Commands, c => c.Name == "Open Settings" && c.Category == "File");
+        Assert.Contains(registry.Commands, c => c.Name == "Toggle Line Filters" && c.Category == "View");
+        Assert.Contains(registry.Commands, c => c.Name == "Toggle Breadcrumb Bar" && c.Category == "View");
+        Assert.Contains(registry.Commands, c => c.Name == "Check for Updates" && c.Category == "Help");
         Assert.Contains(registry.Commands, c => c.Name == "Zoom In" && c.ShortcutText == "Ctrl++");
         Assert.Contains(registry.Commands, c => c.Name == "Checksum: SHA-512" && c.Category == "Text Tools");
     }

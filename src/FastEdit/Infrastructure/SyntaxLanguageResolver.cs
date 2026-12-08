@@ -80,6 +80,14 @@ public static class SyntaxLanguageResolver
             [".conf"] = "INI",
         };
 
+    public static IReadOnlyList<string> AvailableLanguages { get; } =
+        new[] { "" }
+            .Concat(FileNameLanguages.Values)
+            .Concat(ExtensionLanguages.Values)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(lang => string.IsNullOrEmpty(lang) ? "" : lang, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
     public static string Resolve(string filePath)
     {
         var fileName = Path.GetFileName(filePath);

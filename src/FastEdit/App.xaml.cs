@@ -14,11 +14,13 @@ namespace FastEdit;
 public partial class App : Application
 {
     private IHost? _host;
+    private SingleInstanceIpc? _singleInstanceIpc;
 
     public static IServiceProvider Services { get; private set; } = null!;
 
     /// <summary>Command-line file paths passed to the app (e.g. from Explorer "Open with").</summary>
     public static IReadOnlyList<string> StartupFiles { get; private set; } = Array.Empty<string>();
+    public static StartupArguments StartupArgs { get; private set; } = StartupArguments.Empty;
     public static bool HasAnotherRunningInstance { get; private set; }
 
     protected override void OnStartup(StartupEventArgs e)
@@ -26,27 +28,25 @@ public partial class App : Application
         base.OnStartup(e);
         HasAnotherRunningInstance = DetectAnotherRunningInstance();
 
-        // Capture any file paths passed on the command line (e.g. Explorer
-        // "Open with FastEdit" passes the clicked file as the first arg).
-        // Filter to args that look like existing files — anything else is
-        // either a switch or malformed and should be ignored silently.
-        if (e.Args is { Length: > 0 })
+        var parsedArgs = StartupArgumentsParser.Parse(e.Args);
+        StartupArgs = parsedArgs;
+        StartupFiles = parsedArgs.ExistingFiles;
+
+        var profilePath = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "FastEdit");
+        var ipc = new SingleInstanceIpc(profilePath);
+
+        if (!parsedArgs.ForceNewWindow &&
+            HasAnotherRunningInstance &&
+            ipc.TryForwardArguments(e.Args ?? Array.Empty<string>()))
         {
-            var files = new List<string>(e.Args.Length);
-            foreach (var arg in e.Args)
-            {
-                if (string.IsNullOrWhiteSpace(arg)) continue;
-                if (arg.StartsWith('-') || arg.StartsWith('/')) continue;
-                try
-                {
-                    var full = System.IO.Path.GetFullPath(arg);
-                    if (System.IO.File.Exists(full))
-                        files.Add(full);
-                }
-                catch { /* invalid path — ignore */ }
-            }
-            StartupFiles = files;
+            ipc.Dispose();
+            Shutdown();
+            return;
         }
+
+        _singleInstanceIpc = ipc;
 
         // Global exception handlers for debugging
         DispatcherUnhandledException += (s, args) =>
@@ -120,6 +120,10 @@ public partial class App : Application
         var mainWindow = Services.GetRequiredService<MainWindow>();
         mainWindow.Show();
 
+        // Listen for files/folders forwarded from subsequent launches
+        _singleInstanceIpc?.StartListening(incomingArgs =>
+            mainWindow.HandleExternalLaunchArguments(incomingArgs));
+
         // Start auto-save service
         var autoSave = Services.GetRequiredService<AutoSaveService>();
         var mainVm = Services.GetRequiredService<MainViewModel>();
@@ -160,7 +164,10 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        var autoSave = Services.GetService<AutoSaveService>();
+        _singleInstanceIpc?.Dispose();
+        _singleInstanceIpc = null;
+
+        var autoSave = Services?.GetService<AutoSaveService>();
         autoSave?.Stop();
         autoSave?.MarkCleanShutdown();
 

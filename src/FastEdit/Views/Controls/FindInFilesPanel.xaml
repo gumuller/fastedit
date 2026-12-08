@@ -31,31 +31,73 @@
 
         <!-- Search Controls -->
         <StackPanel Grid.Row="1" Margin="8,0,8,6">
-            <TextBox x:Name="SearchBox" Text="{Binding SearchPattern, UpdateSourceTrigger=PropertyChanged}"
-                     Background="{DynamicResource EditorBackgroundBrush}"
-                     Foreground="{DynamicResource WindowForegroundBrush}"
-                     BorderBrush="{DynamicResource PanelBorderBrush}"
-                     Padding="4,3" Margin="0,0,0,4"
-                     KeyDown="SearchBox_KeyDown"/>
+            <Grid Margin="0,0,0,4">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="{Binding FolderDisplay}"
+                           Foreground="{DynamicResource TabForegroundBrush}"
+                           FontSize="11" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" ToolTip="{Binding FolderDisplay}"/>
+                <Button Grid.Column="1" Content="Folder..." Command="{Binding BrowseFolderCommand}"
+                        Margin="6,0,0,0" Padding="8,2" FontSize="11"
+                        Foreground="{DynamicResource WindowForegroundBrush}"
+                        Background="{DynamicResource TabActiveBackgroundBrush}"/>
+            </Grid>
+
+            <Grid Margin="0,0,0,4">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="6"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="SearchBox" Grid.Column="0"
+                         Text="{Binding SearchPattern, UpdateSourceTrigger=PropertyChanged}"
+                         Background="{DynamicResource EditorBackgroundBrush}"
+                         Foreground="{DynamicResource WindowForegroundBrush}"
+                         BorderBrush="{DynamicResource PanelBorderBrush}"
+                         Padding="4,3" ToolTip="Search pattern"
+                         KeyDown="SearchBox_KeyDown"/>
+                <TextBox Grid.Column="2"
+                         Text="{Binding ReplacePattern, UpdateSourceTrigger=PropertyChanged}"
+                         Background="{DynamicResource EditorBackgroundBrush}"
+                         Foreground="{DynamicResource WindowForegroundBrush}"
+                         BorderBrush="{DynamicResource PanelBorderBrush}"
+                         Padding="4,3" ToolTip="Replace with (for Replace All in Files)"/>
+            </Grid>
 
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="6"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <TextBox Text="{Binding FileFilter, UpdateSourceTrigger=PropertyChanged}"
+                <TextBox Grid.Column="0" Text="{Binding FileFilter, UpdateSourceTrigger=PropertyChanged}"
                          Background="{DynamicResource EditorBackgroundBrush}"
                          Foreground="{DynamicResource WindowForegroundBrush}"
                          BorderBrush="{DynamicResource PanelBorderBrush}"
-                         Padding="4,3" ToolTip="File filter (e.g. *.cs;*.xml)"/>
+                         Padding="4,3" ToolTip="Include file filter (e.g. *.cs;*.xml)"/>
 
-                <Button Grid.Column="1" Content="Search" Command="{Binding SearchCommand}"
-                        Margin="4,0,0,0" Padding="12,3"
+                <TextBox Grid.Column="2" Text="{Binding ExcludeFilter, UpdateSourceTrigger=PropertyChanged}"
+                         Background="{DynamicResource EditorBackgroundBrush}"
+                         Foreground="{DynamicResource WindowForegroundBrush}"
+                         BorderBrush="{DynamicResource PanelBorderBrush}"
+                         Padding="4,3" ToolTip="Exclude patterns (e.g. *.min.js;dist)"/>
+
+                <Button Grid.Column="3" Content="Search" Command="{Binding SearchCommand}"
+                        Margin="4,0,0,0" Padding="10,3"
                         Foreground="{DynamicResource WindowForegroundBrush}"
                         Background="{DynamicResource TabActiveBackgroundBrush}"/>
-                <Button Grid.Column="2" Content="Cancel" Command="{Binding CancelSearchCommand}"
+                <Button Grid.Column="4" Content="Replace All" Command="{Binding ReplaceInFilesCommand}"
+                        Margin="4,0,0,0" Padding="10,3"
+                        Foreground="{DynamicResource WindowForegroundBrush}"
+                        Background="{DynamicResource TabActiveBackgroundBrush}"/>
+                <Button Grid.Column="5" Content="Cancel" Command="{Binding CancelSearchCommand}"
                         IsEnabled="{Binding IsSearching}"
                         Margin="4,0,0,0" Padding="8,3"
                         Foreground="{DynamicResource WindowForegroundBrush}"
@@ -64,6 +106,8 @@
 
             <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
                 <CheckBox Content="Match Case" IsChecked="{Binding MatchCase}"
+                          Foreground="{DynamicResource WindowForegroundBrush}" Margin="0,0,12,0"/>
+                <CheckBox Content="Whole Word" IsChecked="{Binding WholeWord}"
                           Foreground="{DynamicResource WindowForegroundBrush}" Margin="0,0,12,0"/>
                 <CheckBox Content="Regex" IsChecked="{Binding UseRegex}"
                           Foreground="{DynamicResource WindowForegroundBrush}"/>

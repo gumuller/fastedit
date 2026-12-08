@@ -243,6 +243,18 @@ public class SettingsService : ISettingsService, IShutdownSessionStore
         }
     }
 
+    public bool ShowHiddenFiles
+    {
+        get => _settings.ShowHiddenFiles;
+        set
+        {
+            if (_settings.ShowHiddenFiles == value)
+                return;
+            _settings.ShowHiddenFiles = value;
+            Save();
+        }
+    }
+
     public bool CheckForUpdatesOnStartup
     {
         get => _settings.CheckForUpdatesOnStartup;
@@ -611,6 +623,7 @@ public class SettingsService : ISettingsService, IShutdownSessionStore
         public bool WindowMaximized { get; set; }
         public bool ExplorerVisible { get; set; } = true;
         public double ExplorerWidth { get; set; } = 250;
+        public bool ShowHiddenFiles { get; set; }
     }
 
     [Flags]
