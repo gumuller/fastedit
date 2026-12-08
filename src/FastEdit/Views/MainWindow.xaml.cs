@@ -966,11 +966,72 @@ public partial class MainWindow : FluentWindow
     {
         if (e.ClickCount == 2)
         {
-            WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+            ToggleMaximizeRestore();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.LeftButton != MouseButtonState.Pressed)
+            return;
+
+        if (WindowState == WindowState.Maximized)
+        {
+            var pointInWindow = e.GetPosition(this);
+            var screenPoint = PointToScreen(pointInWindow);
+            var ratioX = ActualWidth > 0 ? pointInWindow.X / ActualWidth : 0.5;
+
+            WindowState = WindowState.Normal;
+            UpdateMaximizeRestoreIcon();
+
+            var targetWidth = RestoreBounds.Width > 0 ? RestoreBounds.Width : Width;
+            Left = screenPoint.X - (targetWidth * ratioX);
+            Top = screenPoint.Y - pointInWindow.Y;
+        }
+
+        DragMove();
+    }
+
+    private void TabStripScrollViewer_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        // Only treat clicks on empty ScrollViewer background (not on a tab border or button) as titlebar drag.
+        if (e.OriginalSource is DependencyObject source &&
+            (FindVisualAncestor<System.Windows.Controls.Button>(source) != null ||
+             IsInsideTabHeader(source)))
+        {
+            return;
+        }
+
+        TitleBar_MouseLeftButtonDown(sender, e);
+    }
+
+    private static bool IsInsideTabHeader(DependencyObject? current)
+    {
+        while (current != null)
+        {
+            if (current is Border border && border.Tag is EditorTabViewModel)
+                return true;
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return false;
+    }
+
+    private void ToggleMaximizeRestore()
+    {
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+        UpdateMaximizeRestoreIcon();
+    }
+
+    private void UpdateMaximizeRestoreIcon()
+    {
+        if (WindowState == WindowState.Maximized)
+        {
+            MaxRestoreIcon.Text = "\uE923";
+            MaxRestoreButton.ToolTip = "Restore Down";
         }
         else
         {
-            DragMove();
+            MaxRestoreIcon.Text = "\uE922";
+            MaxRestoreButton.ToolTip = "Maximize";
         }
     }
 

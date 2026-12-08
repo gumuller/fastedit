@@ -279,6 +279,30 @@ public sealed class EditorWorkflowTests
         app.Close();
     }
 
+    [Fact]
+    [Trait("Category", "E2E")]
+    public void TitleBar_Drag_Moves_Window()
+    {
+        using var app = new DesktopApp(_output);
+        var path = app.CreateFile("drag.txt", "hello");
+        app.Start(path);
+        app.WaitForEditor(Path.GetFileName(path));
+        app.FocusEditor();
+
+        var initialRect = app.WindowBounds;
+        // Drag from the empty titlebar region to the left of the caption buttons
+        var start = new System.Drawing.Point(initialRect.Right - 220, initialRect.Top + 14);
+        var end = new System.Drawing.Point(start.X + 80, start.Y + 50);
+        Mouse.Drag(start, end);
+
+        DesktopApp.Until(() =>
+        {
+            var moved = app.WindowBounds;
+            return moved.Left >= initialRect.Left + 40 && moved.Top >= initialRect.Top + 20;
+        }, "Dragging the title bar did not move the FastEdit window.");
+        app.Close();
+    }
+
     private static bool HasPublishedAutoSave(string directory, string filePath, int expectedCursorOffset)
     {
         if (!Directory.Exists(directory))

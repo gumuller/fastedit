@@ -28,6 +28,7 @@ internal sealed class DesktopApp : IDisposable
     public string WorkingDirectory { get; }
     public string ExecutablePath => _executable;
     public string AutoSaveDirectory => Path.Combine(_profile, "AutoSave");
+    public System.Drawing.Rectangle WindowBounds => _window!.BoundingRectangle;
 
     public DesktopApp(ITestOutputHelper output)
     {
