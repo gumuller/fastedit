@@ -22,6 +22,8 @@ public class VirtualizedByteBuffer : IDisposable
     private bool _useMemoryMapping;
     private readonly LruCache<long, byte[]> _pageCache;
     private readonly Dictionary<long, byte> _modifications = new();
+    private readonly Stack<ByteEdit> _undoStack = new();
+    private readonly Stack<ByteEdit> _redoStack = new();
     private readonly object _modificationsLock = new();
     private readonly object _streamLock = new();
     private readonly object _searchLifecycleLock = new();
@@ -47,6 +49,25 @@ public class VirtualizedByteBuffer : IDisposable
                 return _modifications.Count > 0;
         }
     }
+
+    public bool CanUndo
+    {
+        get
+        {
+            lock (_modificationsLock)
+                return _undoStack.Count > 0;
+        }
+    }
+
+    public bool CanRedo
+    {
+        get
+        {
+            lock (_modificationsLock)
+                return _redoStack.Count > 0;
+        }
+    }
+
     public event EventHandler? ModificationsChanged;
 
     public VirtualizedByteBuffer(string filePath)
@@ -95,22 +116,94 @@ public class VirtualizedByteBuffer : IDisposable
         if (offset < 0 || offset >= _fileLength)
             return;
 
+        var originalDiskByte = ReadBackingByte(offset);
         lock (_modificationsLock)
-            _modifications[offset] = value;
+        {
+            var hadModification = _modifications.TryGetValue(offset, out var previousValue);
+            var oldValue = hadModification ? previousValue : originalDiskByte;
+            if (oldValue == value && hadModification)
+                return;
 
-        // Update cached page if present
+            _undoStack.Push(new ByteEdit(offset, oldValue, value, hadModification));
+            _redoStack.Clear();
+
+            if (!hadModification && value == originalDiskByte)
+                _modifications.Remove(offset);
+            else
+                _modifications[offset] = value;
+        }
+
+        UpdateCachedPageByte(offset, value);
+        ModificationsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    public bool Undo(out long affectedOffset)
+    {
+        affectedOffset = -1;
+        ByteEdit edit;
+        lock (_modificationsLock)
+        {
+            if (_undoStack.Count == 0)
+                return false;
+
+            edit = _undoStack.Pop();
+            _redoStack.Push(edit);
+            if (edit.HadPreviousModification)
+                _modifications[edit.Offset] = edit.OldValue;
+            else
+                _modifications.Remove(edit.Offset);
+        }
+
+        UpdateCachedPageByte(edit.Offset, edit.OldValue);
+        affectedOffset = edit.Offset;
+        ModificationsChanged?.Invoke(this, EventArgs.Empty);
+        return true;
+    }
+
+    public bool Redo(out long affectedOffset)
+    {
+        affectedOffset = -1;
+        ByteEdit edit;
+        lock (_modificationsLock)
+        {
+            if (_redoStack.Count == 0)
+                return false;
+
+            edit = _redoStack.Pop();
+            _undoStack.Push(edit);
+            _modifications[edit.Offset] = edit.NewValue;
+        }
+
+        UpdateCachedPageByte(edit.Offset, edit.NewValue);
+        affectedOffset = edit.Offset;
+        ModificationsChanged?.Invoke(this, EventArgs.Empty);
+        return true;
+    }
+
+    private byte ReadBackingByte(long offset)
+    {
+        long pageNumber = offset / PageSize;
+        var page = GetOrLoadPage(pageNumber);
+        int pageOffset = (int)(offset % PageSize);
+        return pageOffset < page.Length ? page[pageOffset] : (byte)0;
+    }
+
+    private void UpdateCachedPageByte(long offset, byte value)
+    {
         long pageNumber = offset / PageSize;
         if (_pageCache.TryGet(pageNumber, out var page))
         {
             int pageOffset = (int)(offset % PageSize);
             if (pageOffset < page.Length)
-            {
                 page[pageOffset] = value;
-            }
         }
-
-        ModificationsChanged?.Invoke(this, EventArgs.Empty);
     }
+
+    private readonly record struct ByteEdit(
+        long Offset,
+        byte OldValue,
+        byte NewValue,
+        bool HadPreviousModification);
 
     public byte GetByte(long offset)
     {
@@ -212,6 +305,8 @@ public class VirtualizedByteBuffer : IDisposable
                     try
                     {
                         _modifications.Clear();
+                        _undoStack.Clear();
+                        _redoStack.Clear();
                         _pageCache.Clear();
                     }
                     finally
@@ -251,6 +346,8 @@ public class VirtualizedByteBuffer : IDisposable
                 DeleteOwnedBackingPath(editedBackingPath);
             }
             _modifications.Clear();
+            _undoStack.Clear();
+            _redoStack.Clear();
         }
         _pageCache.Clear();
         ModificationsChanged?.Invoke(this, EventArgs.Empty);

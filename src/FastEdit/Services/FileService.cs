@@ -96,10 +96,7 @@ public class FileService : IFileService
                 stream.Flush(flushToDisk: true);
             }
 
-            if (File.Exists(fullPath))
-                File.Replace(tempPath, fullPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
-            else
-                File.Move(tempPath, fullPath, overwrite: true);
+            await CommitTempFileAsync(tempPath, fullPath);
         }
         finally
         {
@@ -108,6 +105,38 @@ public class FileService : IFileService
                 try { File.Delete(tempPath); } catch { /* best-effort cleanup */ }
             }
         }
+    }
+
+    private static async Task CommitTempFileAsync(string tempPath, string fullPath)
+    {
+        const int maxAttempts = 8;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (File.Exists(fullPath))
+                    File.Replace(tempPath, fullPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                else
+                    File.Move(tempPath, fullPath, overwrite: true);
+                return;
+            }
+            catch (IOException ex) when (attempt < maxAttempts - 1 && IsRetryableReplaceError(ex))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(15 * (attempt + 1)));
+            }
+            catch (IOException ex) when (IsRetryableReplaceError(ex) && File.Exists(tempPath))
+            {
+                // Final fallback to atomic rename overwrite when Defender transiently blocks ReplaceFile's delete step
+                File.Move(tempPath, fullPath, overwrite: true);
+                return;
+            }
+        }
+    }
+
+    private static bool IsRetryableReplaceError(IOException exception)
+    {
+        var errorCode = exception.HResult & 0xFFFF;
+        return errorCode is 5 or 32 or 33 or 1175;
     }
 
     private static (Encoding encoding, bool hasBom) DetectEncoding(ReadOnlySpan<byte> bytes, bool sampleCoversEntireFile)

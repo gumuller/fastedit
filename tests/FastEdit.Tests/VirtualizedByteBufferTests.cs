@@ -544,6 +544,36 @@ public class VirtualizedByteBufferTests : IDisposable
     }
 
     [Fact]
+    public void UndoAndRedo_RestoresBytesAndTracksDirtyState()
+    {
+        var path = CreateTempFile(new byte[] { 0x10, 0x20, 0x30 });
+        using var buffer = new VirtualizedByteBuffer(path);
+
+        buffer.SetByte(1, 0xAA);
+        buffer.SetByte(1, 0xBB);
+        Assert.True(buffer.HasModifications);
+        Assert.True(buffer.CanUndo);
+        Assert.False(buffer.CanRedo);
+
+        Assert.True(buffer.Undo(out var offset1));
+        Assert.Equal(1, offset1);
+        Assert.Equal(0xAA, buffer.GetByte(1));
+        Assert.True(buffer.HasModifications);
+        Assert.True(buffer.CanRedo);
+
+        Assert.True(buffer.Undo(out var offset2));
+        Assert.Equal(1, offset2);
+        Assert.Equal(0x20, buffer.GetByte(1));
+        Assert.False(buffer.HasModifications);
+        Assert.False(buffer.CanUndo);
+
+        Assert.True(buffer.Redo(out var redoOffset));
+        Assert.Equal(1, redoOffset);
+        Assert.Equal(0xAA, buffer.GetByte(1));
+        Assert.True(buffer.HasModifications);
+    }
+
+    [Fact]
     public void Works_With_Large_File()
     {
         // Create a 256KB file to exercise paged reading

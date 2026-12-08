@@ -96,4 +96,27 @@ public class DiffServiceTests
         var changed = result.LeftDiffLines.FirstOrDefault();
         Assert.Equal(2, changed.LineNum);
     }
+
+    [Fact]
+    public void ComputeDiff_IgnoreWhitespace_TreatsWhitespaceOnlyChangesAsUnchanged()
+    {
+        var withWs = _sut.ComputeDiff("hello world", "hello   world", ignoreWhitespace: false);
+        var ignoreWs = _sut.ComputeDiff("hello world", "hello   world", ignoreWhitespace: true);
+
+        Assert.True(withWs.ChangeCount > 0);
+        Assert.Equal(0, ignoreWs.ChangeCount);
+    }
+
+    [Fact]
+    public void ComputeDiff_ComputesHunkStartLinesAndInlineSubPieces()
+    {
+        var left = "same1\nhello world\nsame2\nfoo bar\nsame3";
+        var right = "same1\nhello planet\nsame2\nfoo baz\nsame3";
+
+        var result = _sut.ComputeDiff(left, right);
+
+        Assert.Equal([2, 4], result.Hunks);
+        Assert.NotEmpty(result.LeftLines[1].SubPieces!);
+        Assert.NotEmpty(result.RightLines[1].SubPieces!);
+    }
 }

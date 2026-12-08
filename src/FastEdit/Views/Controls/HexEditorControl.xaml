@@ -4,9 +4,15 @@
              Background="{DynamicResource EditorBackgroundBrush}"
              Focusable="True"
              KeyDown="HexCanvas_KeyDown"
+             TextInput="HexCanvas_TextInput"
              MouseLeftButtonDown="HexCanvas_MouseDown">
 
     <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
@@ -14,15 +20,17 @@
 
         <!-- Hex Content Canvas -->
         <Canvas x:Name="HexCanvas"
-                Grid.Column="0"
+                Grid.Row="0" Grid.Column="0"
                 ClipToBounds="True"
                 Focusable="True"
                 MouseWheel="HexCanvas_MouseWheel"
-                MouseLeftButtonDown="HexCanvas_MouseDown"/>
+                MouseLeftButtonDown="HexCanvas_MouseDown"
+                MouseMove="HexCanvas_MouseMove"
+                MouseLeftButtonUp="HexCanvas_MouseUp"/>
 
-        <!-- Hex Search Panel (floating overlay, matches text editor search style) -->
+        <!-- Hex Search & Go To Offset Panel -->
         <Border x:Name="HexSearchBar"
-                Grid.Column="0"
+                Grid.Row="0" Grid.Column="0"
                 HorizontalAlignment="Right"
                 VerticalAlignment="Top"
                 Background="{DynamicResource PanelBackgroundBrush}"
@@ -30,7 +38,7 @@
                 BorderThickness="1"
                 CornerRadius="6"
                 Padding="8,6"
-                Margin="0,0,20,0"
+                Margin="0,8,20,0"
                 Visibility="Collapsed">
             <StackPanel Orientation="Vertical">
                 <!-- Search Row -->
@@ -50,7 +58,7 @@
                     <!-- Search TextBox -->
                     <TextBox x:Name="HexSearchBox" Grid.Column="0"
                              Style="{StaticResource FastEditSearchTextBoxStyle}"
-                             MinWidth="280"
+                             MinWidth="260"
                              KeyDown="HexSearchBox_KeyDown"
                              FontFamily="Cascadia Code, Consolas"
                              ToolTip="Hex bytes (FF 00 AB) or quoted text (&quot;hello&quot;)"/>
@@ -104,17 +112,40 @@
                     </Button>
                 </Grid>
 
-                <!-- Match Count -->
-                <TextBlock x:Name="HexSearchStatus"
-                           Margin="0,4,0,0"
-                           Foreground="{DynamicResource TabForegroundBrush}"
-                           FontSize="11"/>
+                <!-- Go to Offset Row -->
+                <Grid Margin="0,6,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="6"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0" Text="Go to offset"
+                               VerticalAlignment="Center"
+                               Foreground="{DynamicResource TabForegroundBrush}"
+                               FontSize="11"/>
+
+                    <TextBox x:Name="HexGotoOffsetBox" Grid.Column="2"
+                             Style="{StaticResource FastEditSearchTextBoxStyle}"
+                             MinWidth="110" Width="110"
+                             KeyDown="HexGotoOffsetBox_KeyDown"
+                             FontFamily="Cascadia Code, Consolas"
+                             ToolTip="Hex (0x100) or decimal (256) offset, press Enter"/>
+
+                    <TextBlock x:Name="HexSearchStatus"
+                               Grid.Column="4"
+                               VerticalAlignment="Center"
+                               Foreground="{DynamicResource TabForegroundBrush}"
+                               FontSize="11"/>
+                </Grid>
             </StackPanel>
         </Border>
 
         <!-- Vertical ScrollBar -->
         <ScrollBar x:Name="VerticalScrollBar"
-                   Grid.Column="1"
+                   Grid.Row="0" Grid.Column="1"
                    Orientation="Vertical"
                    Minimum="0"
                    Maximum="0"
@@ -123,5 +154,31 @@
                    LargeChange="1"
                    SmallChange="1"
                    ValueChanged="ScrollBar_ValueChanged"/>
+
+        <!-- Horizontal ScrollBar -->
+        <ScrollBar x:Name="HorizontalScrollBar"
+                   Grid.Row="1" Grid.Column="0"
+                   Orientation="Horizontal"
+                   Minimum="0"
+                   Maximum="0"
+                   ViewportSize="100"
+                   Value="0"
+                   LargeChange="40"
+                   SmallChange="16"
+                   ValueChanged="HorizontalScrollBar_ValueChanged"/>
+
+        <!-- Data Inspector Footer -->
+        <Border Grid.Row="2" Grid.ColumnSpan="2"
+                Background="{DynamicResource StatusBarBackgroundBrush}"
+                BorderBrush="{DynamicResource PanelBorderBrush}"
+                BorderThickness="0,1,0,0"
+                Padding="8,3">
+            <TextBlock x:Name="DataInspectorText"
+                       Foreground="{DynamicResource StatusBarForegroundBrush}"
+                       FontFamily="Cascadia Code, Consolas"
+                       FontSize="11"
+                       TextTrimming="CharacterEllipsis"
+                       Text="Select a byte to inspect values (Tab: Hex/ASCII, Ctrl+G: Offset, Ctrl+C: Copy Hex, Ctrl+Shift+C: Copy Text)"/>
+        </Border>
     </Grid>
 </UserControl>

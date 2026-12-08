@@ -1,10 +1,12 @@
 using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using FastEdit.Core.HexEngine;
+using FastEdit.Helpers;
 using FastEdit.Infrastructure;
 using FastEdit.ViewModels;
 
@@ -12,20 +14,27 @@ namespace FastEdit.Views.Controls;
 
 public partial class HexEditorControl : UserControl
 {
+    private const int MaxCopyBytes = 1024 * 1024;
     private readonly Typeface _typeface;
-    private readonly double _lineHeight;
-    private readonly double _charWidth;
-    private const double HexFontSize = 14;
+    private double _hexFontSize = 14;
+    private double _lineHeight;
+    private double _charWidth;
+    private readonly DrawingVisual _drawingVisual = new();
+    private readonly VisualHost _visualHost;
 
     private EditorTabViewModel? _viewModel;
     private VirtualizedByteBuffer? _subscribedByteBuffer;
     private long _scrollPosition;
+    private double _horizontalOffset;
     private int _visibleRows;
     private CancellationTokenSource? _searchCts;
 
     // Selection and editing
     private long _selectedOffset = -1;
+    private long _selectionAnchorOffset = -1;
     private bool _editingHighNibble = true;
+    private bool _focusAsciiColumn;
+    private bool _isDraggingSelection;
 
     internal long SelectedOffset => _selectedOffset;
     internal bool CanEditSelection =>
@@ -49,13 +58,10 @@ public partial class HexEditorControl : UserControl
         _typeface = new Typeface(new FontFamily("Cascadia Code, Consolas, Courier New"),
             FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
 
-        // Calculate character metrics
-        var formattedText = new FormattedText(
-            "W", CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
-            _typeface, HexFontSize, Brushes.Black, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+        RecalculateFontMetrics();
 
-        _charWidth = formattedText.Width;
-        _lineHeight = formattedText.Height + 4;
+        _visualHost = new VisualHost(_drawingVisual);
+        HexCanvas.Children.Add(_visualHost);
 
         DataContextChanged += OnDataContextChanged;
         SizeChanged += OnSizeChanged;
@@ -64,10 +70,21 @@ public partial class HexEditorControl : UserControl
         Unloaded += OnUnloaded;
     }
 
+    private void RecalculateFontMetrics()
+    {
+        var formattedText = new FormattedText(
+            "W", CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
+            _typeface, _hexFontSize, Brushes.Black, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+
+        _charWidth = formattedText.Width;
+        _lineHeight = formattedText.Height + 4;
+    }
+
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         SubscribeToByteBuffer(_viewModel?.ByteBuffer);
         RefreshBrushes();
+        RenderHex();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -96,12 +113,18 @@ public partial class HexEditorControl : UserControl
         CancelSearch();
         ClearSearchResults();
         _selectedOffset = -1;
+        _selectionAnchorOffset = -1;
+        _focusAsciiColumn = false;
         _scrollPosition = 0;
+        _horizontalOffset = 0;
         VerticalScrollBar.Value = 0;
+        HorizontalScrollBar.Value = 0;
         _viewModel = e.NewValue as EditorTabViewModel;
         SubscribeToByteBuffer(IsLoaded ? _viewModel?.ByteBuffer : null);
         UpdateScrollBar();
+        UpdateHorizontalScrollBar();
         RefreshBrushes();
+        UpdateDataInspector();
         RenderHex();
     }
 
@@ -131,7 +154,9 @@ public partial class HexEditorControl : UserControl
             viewModel.ByteBuffer.Length == 0 || selectedOffset < 0
             ? -1
             : Math.Clamp(selectedOffset, 0, viewModel.ByteBuffer.Length - 1);
+        _selectionAnchorOffset = _selectedOffset;
         UpdateScrollBar();
+        UpdateHorizontalScrollBar();
         var scrollRow = double.IsFinite(scrollOffset)
             ? Math.Max(0, scrollOffset)
             : 0;
@@ -139,13 +164,15 @@ public partial class HexEditorControl : UserControl
             VerticalScrollBar.Maximum,
             scrollRow);
         _scrollPosition = (long)VerticalScrollBar.Value;
+        UpdateDataInspector();
         RenderHex();
     }
 
     private void OnSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        _visibleRows = (int)(HexCanvas.ActualHeight / _lineHeight) + 1;
+        _visibleRows = Math.Max(1, (int)(HexCanvas.ActualHeight / _lineHeight) + 1);
         UpdateScrollBar();
+        UpdateHorizontalScrollBar();
         RenderHex();
     }
 
@@ -159,14 +186,62 @@ public partial class HexEditorControl : UserControl
         VerticalScrollBar.LargeChange = _visibleRows;
     }
 
+    private void UpdateHorizontalScrollBar()
+    {
+        var bytesPerRow = _viewModel?.BytesPerRow ?? 16;
+        var contentWidth = ComputeContentWidth(bytesPerRow);
+        var viewportWidth = Math.Max(1, HexCanvas.ActualWidth);
+        var maxOffset = Math.Max(0, contentWidth - viewportWidth);
+        HorizontalScrollBar.Maximum = maxOffset;
+        HorizontalScrollBar.ViewportSize = viewportWidth;
+        HorizontalScrollBar.LargeChange = Math.Max(20, viewportWidth / 2);
+        _horizontalOffset = Math.Clamp(_horizontalOffset, 0, maxOffset);
+        HorizontalScrollBar.Value = _horizontalOffset;
+    }
+
+    private double ComputeContentWidth(int bytesPerRow)
+    {
+        double offsetWidth = _charWidth * 10;
+        int extraGroups = Math.Max(0, (bytesPerRow - 1) / 8);
+        double hexWidth = _charWidth * (bytesPerRow * 3 + extraGroups + 1);
+        double asciiStart = offsetWidth + hexWidth + 20;
+        return asciiStart + _charWidth * bytesPerRow + 16;
+    }
+
     private void ScrollBar_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         _scrollPosition = (long)e.NewValue;
         RenderHex();
     }
 
+    private void HorizontalScrollBar_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        _horizontalOffset = e.NewValue;
+        RenderHex();
+    }
+
     private void HexCanvas_MouseWheel(object sender, MouseWheelEventArgs e)
     {
+        if (Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            _hexFontSize = Math.Clamp(_hexFontSize + (e.Delta > 0 ? 1 : -1), 8, 36);
+            RecalculateFontMetrics();
+            _visibleRows = Math.Max(1, (int)(HexCanvas.ActualHeight / _lineHeight) + 1);
+            UpdateScrollBar();
+            UpdateHorizontalScrollBar();
+            RenderHex();
+            e.Handled = true;
+            return;
+        }
+
+        if (Keyboard.Modifiers == ModifierKeys.Shift)
+        {
+            var hDelta = e.Delta > 0 ? -40 : 40;
+            HorizontalScrollBar.Value = Math.Clamp(HorizontalScrollBar.Value + hDelta, 0, HorizontalScrollBar.Maximum);
+            e.Handled = true;
+            return;
+        }
+
         // Scroll 3 lines per wheel notch
         var delta = e.Delta > 0 ? -3 : 3;
         var newValue = Math.Max(0, Math.Min(VerticalScrollBar.Maximum, VerticalScrollBar.Value + delta));
@@ -174,55 +249,111 @@ public partial class HexEditorControl : UserControl
         e.Handled = true;
     }
 
+    private (long Offset, bool IsAscii)? HitTestByte(Point pos)
+    {
+        if (_viewModel?.ByteBuffer == null || _viewModel.ByteBuffer.Length == 0)
+            return null;
+
+        var bytesPerRow = _viewModel.BytesPerRow;
+        double x = pos.X + _horizontalOffset;
+        int row = Math.Max(0, (int)(pos.Y / _lineHeight));
+
+        double offsetWidth = _charWidth * 10;
+        double hexWidth = _charWidth * (bytesPerRow * 3 + 2);
+        double asciiStart = offsetWidth + hexWidth + 20;
+
+        int byteInRow;
+        bool isAscii = false;
+
+        if (x >= asciiStart)
+        {
+            byteInRow = (int)((x - asciiStart) / _charWidth);
+            isAscii = true;
+        }
+        else if (x >= offsetWidth)
+        {
+            double hexAreaX = x - offsetWidth;
+            byteInRow = (int)(hexAreaX / (_charWidth * 3));
+            int groups = Math.Max(0, byteInRow / 8);
+            byteInRow = (int)((hexAreaX - groups * _charWidth) / (_charWidth * 3));
+        }
+        else
+        {
+            return null;
+        }
+
+        if (byteInRow < 0 || byteInRow >= bytesPerRow)
+            return null;
+
+        long offset = (_scrollPosition + row) * bytesPerRow + byteInRow;
+        if (offset < 0 || offset >= _viewModel.ByteBuffer.Length)
+            return null;
+
+        return (offset, isAscii);
+    }
+
     private void HexCanvas_MouseDown(object sender, MouseButtonEventArgs e)
     {
         Focus();
 
-        if (_viewModel?.ByteBuffer == null) return;
+        var hit = HitTestByte(e.GetPosition(HexCanvas));
+        if (hit == null) return;
 
-        var pos = e.GetPosition(HexCanvas);
-        var bytesPerRow = _viewModel.BytesPerRow;
-
-        // Layout calculations (must match RenderHex)
-        double offsetWidth = _charWidth * 10;
-
-        // Check if click is in hex area
-        if (pos.X < offsetWidth) return;
-
-        // Calculate which row was clicked
-        int row = (int)(pos.Y / _lineHeight);
-
-        // Calculate which byte in the row
-        double hexAreaX = pos.X - offsetWidth;
-        int byteInRow = (int)(hexAreaX / (_charWidth * 3));
-
-        // Account for extra space every 8 bytes
-        int groups = byteInRow / 8;
-        byteInRow = (int)((hexAreaX - groups * _charWidth) / (_charWidth * 3));
-
-        if (byteInRow < 0 || byteInRow >= bytesPerRow) return;
-
-        // Calculate absolute offset
-        long offset = (_scrollPosition + row) * bytesPerRow + byteInRow;
-
-        if (offset >= 0 && offset < _viewModel.ByteBuffer.Length)
+        _focusAsciiColumn = hit.Value.IsAscii;
+        if (Keyboard.Modifiers == ModifierKeys.Shift && _selectionAnchorOffset >= 0)
         {
-            _selectedOffset = offset;
-            _editingHighNibble = true;
-            RenderHex();
+            _selectedOffset = hit.Value.Offset;
+        }
+        else
+        {
+            _selectedOffset = hit.Value.Offset;
+            _selectionAnchorOffset = hit.Value.Offset;
+            _isDraggingSelection = true;
+            HexCanvas.CaptureMouse();
         }
 
+        _editingHighNibble = true;
+        UpdateDataInspector();
+        RenderHex();
         e.Handled = true;
+    }
+
+    private void HexCanvas_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isDraggingSelection) return;
+        var hit = HitTestByte(e.GetPosition(HexCanvas));
+        if (hit == null || hit.Value.Offset == _selectedOffset) return;
+
+        _selectedOffset = hit.Value.Offset;
+        UpdateDataInspector();
+        RenderHex();
+    }
+
+    private void HexCanvas_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_isDraggingSelection)
+        {
+            _isDraggingSelection = false;
+            HexCanvas.ReleaseMouseCapture();
+        }
+    }
+
+    private (long Start, long End) GetSelectionRange()
+    {
+        if (_selectedOffset < 0) return (-1, -1);
+        var anchor = _selectionAnchorOffset >= 0 ? _selectionAnchorOffset : _selectedOffset;
+        return anchor <= _selectedOffset ? (anchor, _selectedOffset) : (_selectedOffset, anchor);
     }
 
     private void HexCanvas_KeyDown(object sender, KeyEventArgs e)
     {
         var buffer = _viewModel?.ByteBuffer;
+        var isEditorSource = ReferenceEquals(e.OriginalSource, HexCanvas) || ReferenceEquals(e.OriginalSource, this);
         var decision = HexEditorKeyInputPolicy.Decide(
             e.Key,
             Keyboard.Modifiers,
             HexSearchBar.Visibility == Visibility.Visible,
-            ReferenceEquals(e.OriginalSource, HexCanvas) || ReferenceEquals(e.OriginalSource, this),
+            isEditorSource,
             CanEditSelection,
             _selectedOffset,
             buffer?.Length ?? 0,
@@ -235,22 +366,115 @@ public partial class HexEditorControl : UserControl
                 ShowSearch();
                 e.Handled = true;
                 return;
+            case HexEditorKeyAction.ShowGoToOffset:
+                ShowGoToOffset();
+                e.Handled = true;
+                return;
             case HexEditorKeyAction.HideSearch:
                 HideSearch();
                 e.Handled = true;
                 return;
+            case HexEditorKeyAction.Undo:
+                if (buffer != null && buffer.Undo(out var undoOffset))
+                {
+                    _selectedOffset = undoOffset;
+                    _selectionAnchorOffset = undoOffset;
+                    _editingHighNibble = true;
+                    EnsureOffsetVisible(undoOffset);
+                    UpdateDataInspector();
+                    RenderHex();
+                }
+                e.Handled = true;
+                return;
+            case HexEditorKeyAction.Redo:
+                if (buffer != null && buffer.Redo(out var redoOffset))
+                {
+                    _selectedOffset = redoOffset;
+                    _selectionAnchorOffset = redoOffset;
+                    _editingHighNibble = true;
+                    EnsureOffsetVisible(redoOffset);
+                    UpdateDataInspector();
+                    RenderHex();
+                }
+                e.Handled = true;
+                return;
+            case HexEditorKeyAction.TogglePane:
+                _focusAsciiColumn = !_focusAsciiColumn;
+                _editingHighNibble = true;
+                UpdateDataInspector();
+                RenderHex();
+                e.Handled = true;
+                return;
+            case HexEditorKeyAction.CopyHex:
+                CopySelection(asHex: true);
+                e.Handled = true;
+                return;
+            case HexEditorKeyAction.CopyText:
+                CopySelection(asHex: false);
+                e.Handled = true;
+                return;
             case HexEditorKeyAction.EditNibble:
-                if (buffer == null) return;
+                if (_focusAsciiColumn || buffer == null) return;
                 ApplyHexNibble(buffer, decision.Nibble);
                 e.Handled = true;
                 return;
             case HexEditorKeyAction.MoveSelection:
                 _selectedOffset = decision.Offset;
+                if (!decision.ExtendSelection)
+                    _selectionAnchorOffset = _selectedOffset;
                 _editingHighNibble = true;
                 EnsureOffsetVisible(_selectedOffset);
+                UpdateDataInspector();
                 RenderHex();
                 e.Handled = true;
                 return;
+        }
+    }
+
+    private void HexCanvas_TextInput(object sender, TextCompositionEventArgs e)
+    {
+        if (!_focusAsciiColumn || !CanEditSelection || string.IsNullOrEmpty(e.Text))
+            return;
+
+        if (!(ReferenceEquals(e.OriginalSource, HexCanvas) || ReferenceEquals(e.OriginalSource, this)))
+            return;
+
+        var buffer = _viewModel?.ByteBuffer;
+        if (buffer == null) return;
+
+        var ch = e.Text[0];
+        if (ch < 0x20 || ch > 0x7E)
+            return;
+
+        buffer.SetByte(_selectedOffset, (byte)ch);
+        if (_selectedOffset < buffer.Length - 1)
+            _selectedOffset++;
+        _selectionAnchorOffset = _selectedOffset;
+        EnsureOffsetVisible(_selectedOffset);
+        UpdateDataInspector();
+        RenderHex();
+        e.Handled = true;
+    }
+
+    private void CopySelection(bool asHex)
+    {
+        var buffer = _viewModel?.ByteBuffer;
+        var (start, end) = GetSelectionRange();
+        if (buffer == null || start < 0 || end < start) return;
+
+        var count = (int)Math.Min(MaxCopyBytes, end - start + 1);
+        var bytes = buffer.GetBytes(start, count);
+        var text = asHex
+            ? string.Join(" ", bytes.ToArray().Select(b => b.ToString("X2")))
+            : Encoding.UTF8.GetString(bytes);
+
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch
+        {
+            // Ignore clipboard contention
         }
     }
 
@@ -270,7 +494,75 @@ public partial class HexEditorControl : UserControl
                 _selectedOffset++;
         }
 
+        _selectionAnchorOffset = _selectedOffset;
+        UpdateDataInspector();
         RenderHex();
+    }
+
+    public void ShowGoToOffset()
+    {
+        HexSearchBar.Visibility = Visibility.Visible;
+        HexSearchBar.UpdateLayout();
+        HexGotoOffsetBox.Focus();
+        HexGotoOffsetBox.SelectAll();
+    }
+
+    private void HexGotoOffsetBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            HideSearch();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key != Key.Enter) return;
+
+        var buffer = _viewModel?.ByteBuffer;
+        if (buffer == null || buffer.Length == 0) return;
+
+        var input = HexGotoOffsetBox.Text.Trim();
+        long parsed;
+        bool ok;
+        if (input.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            ok = long.TryParse(input.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out parsed);
+        else
+            ok = long.TryParse(input, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed);
+
+        if (!ok || parsed < 0 || parsed >= buffer.Length)
+        {
+            HexSearchStatus.Text = $"Offset out of range (0..0x{buffer.Length - 1:X})";
+            e.Handled = true;
+            return;
+        }
+
+        _selectedOffset = parsed;
+        _selectionAnchorOffset = parsed;
+        _editingHighNibble = true;
+        EnsureOffsetVisible(parsed);
+        UpdateDataInspector();
+        RenderHex();
+        HexSearchStatus.Text = $"Jumped to 0x{parsed:X}";
+        Focus();
+        e.Handled = true;
+    }
+
+    private void UpdateDataInspector()
+    {
+        if (DataInspectorText == null) return;
+        var buffer = _viewModel?.ByteBuffer;
+        if (buffer == null || _selectedOffset < 0 || _selectedOffset >= buffer.Length)
+        {
+            DataInspectorText.Text = "Select a byte to inspect values (Tab: Hex/ASCII, Ctrl+G: Offset, Ctrl+C: Copy Hex, Ctrl+Shift+C: Copy Text)";
+            return;
+        }
+
+        var (selStart, selEnd) = GetSelectionRange();
+        var selLen = (int)Math.Min(int.MaxValue, selEnd - selStart + 1);
+        var sampleLen = (int)Math.Min(8, buffer.Length - _selectedOffset);
+        var sample = buffer.GetBytes(_selectedOffset, sampleLen);
+        var modeTag = _focusAsciiColumn ? "[ASCII] " : "[HEX] ";
+        DataInspectorText.Text = modeTag + HexDataInspector.Format(_selectedOffset, sample, selLen);
     }
 
     private void EnsureOffsetVisible(long offset)
@@ -292,9 +584,11 @@ public partial class HexEditorControl : UserControl
 
     private void RenderHex()
     {
-        HexCanvas.Children.Clear();
-
-        if (_viewModel?.ByteBuffer == null) return;
+        if (_viewModel?.ByteBuffer == null)
+        {
+            using var clearDc = _drawingVisual.RenderOpen();
+            return;
+        }
         if (HexCanvas.ActualWidth <= 0 || HexCanvas.ActualHeight <= 0) return;
 
         // Ensure brushes are loaded
@@ -302,6 +596,7 @@ public partial class HexEditorControl : UserControl
 
         var bytesPerRow = _viewModel.BytesPerRow;
         var startOffset = _scrollPosition * bytesPerRow;
+        var (selStart, selEnd) = GetSelectionRange();
 
         // Layout calculations
         double offsetWidth = _charWidth * 10;
@@ -309,78 +604,72 @@ public partial class HexEditorControl : UserControl
         double asciiStart = offsetWidth + hexWidth + 20;
 
         var rows = _viewModel.ByteBuffer.GetRows(startOffset, _visibleRows + 1, bytesPerRow);
-
-        // Use a single DrawingVisual for better performance
-        var drawingVisual = new DrawingVisual();
         var pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
 
-        using (var dc = drawingVisual.RenderOpen())
+        using var dc = _drawingVisual.RenderOpen();
+        // Draw background
+        dc.DrawRectangle(_backgroundBrush, null, new Rect(0, 0, HexCanvas.ActualWidth, HexCanvas.ActualHeight));
+
+        if (_horizontalOffset > 0)
+            dc.PushTransform(new TranslateTransform(-_horizontalOffset, 0));
+
+        double y = 0;
+        foreach (var row in rows)
         {
-            // Draw background
-            dc.DrawRectangle(_backgroundBrush, null, new Rect(0, 0, HexCanvas.ActualWidth, HexCanvas.ActualHeight));
+            if (y > HexCanvas.ActualHeight) break;
 
-            double y = 0;
-            foreach (var row in rows)
+            // Draw offset
+            var offsetText = CreateFormattedText(row.OffsetText + ":", _offsetBrush!, pixelsPerDip);
+            dc.DrawText(offsetText, new Point(4, y));
+
+            // Draw hex bytes and ASCII highlights
+            double x = offsetWidth;
+            for (int i = 0; i < row.Bytes.Length; i++)
             {
-                if (y > HexCanvas.ActualHeight) break;
+                long byteOffset = row.Offset + i;
+                var b = row.Bytes[i];
 
-                // Draw offset
-                var offsetText = CreateFormattedText(row.OffsetText + ":", _offsetBrush!, pixelsPerDip);
-                dc.DrawText(offsetText, new Point(4, y));
+                bool isSelected = selStart >= 0 && byteOffset >= selStart && byteOffset <= selEnd;
+                bool isModified = _viewModel?.ByteBuffer?.IsModified(byteOffset) ?? false;
+                bool isSearchHit = IsInSearchResult(byteOffset);
 
-                // Draw hex bytes
-                double x = offsetWidth;
-                for (int i = 0; i < row.Bytes.Length; i++)
+                // Hex cell highlight
+                if (isSelected)
                 {
-                    long byteOffset = row.Offset + i;
-                    var b = row.Bytes[i];
-
-                    // Check if this byte is selected
-                    bool isSelected = byteOffset == _selectedOffset;
-
-                    // Check if this byte is modified
-                    bool isModified = _viewModel?.ByteBuffer?.IsModified(byteOffset) ?? false;
-
-                    // Check if this byte is in a search result
-                    bool isSearchHit = IsInSearchResult(byteOffset);
-
-                    // Draw selection/modification/search background
-                    if (isSelected)
-                    {
-                        dc.DrawRectangle(_selectionBrush, null, new Rect(x - 1, y, _charWidth * 2 + 2, _lineHeight));
-                    }
-                    else if (isSearchHit)
-                    {
-                        dc.DrawRectangle(_searchHighlightBrush, null, new Rect(x - 1, y, _charWidth * 2 + 2, _lineHeight));
-                    }
-                    else if (isModified)
-                    {
-                        dc.DrawRectangle(_modifiedBrush, null, new Rect(x - 1, y, _charWidth * 2 + 2, _lineHeight));
-                    }
-
-                    var brush = b == 0x00 ? _nullBrush! : _bytesBrush!;
-                    if (isSelected)
-                        brush = _selectedForegroundBrush!;
-
-                    var hexByte = CreateFormattedText(b.ToString("X2"), brush, pixelsPerDip);
-                    dc.DrawText(hexByte, new Point(x, y));
-
-                    x += _charWidth * 3;
-                    if ((i + 1) % 8 == 0)
-                        x += _charWidth;
+                    dc.DrawRectangle(_selectionBrush, null, new Rect(x - 1, y, _charWidth * 2 + 2, _lineHeight));
+                    // Matching ASCII cell highlight
+                    dc.DrawRectangle(_selectionBrush, null, new Rect(asciiStart + i * _charWidth, y, _charWidth, _lineHeight));
+                }
+                else if (isSearchHit)
+                {
+                    dc.DrawRectangle(_searchHighlightBrush, null, new Rect(x - 1, y, _charWidth * 2 + 2, _lineHeight));
+                }
+                else if (isModified)
+                {
+                    dc.DrawRectangle(_modifiedBrush, null, new Rect(x - 1, y, _charWidth * 2 + 2, _lineHeight));
                 }
 
-                // Draw ASCII
-                var asciiText = CreateFormattedText(row.AsciiText, _asciiBrush!, pixelsPerDip);
-                dc.DrawText(asciiText, new Point(asciiStart, y));
+                var brush = b == 0x00 ? _nullBrush! : _bytesBrush!;
+                if (isSelected)
+                    brush = _selectedForegroundBrush!;
 
-                y += _lineHeight;
+                var hexByte = CreateFormattedText(b.ToString("X2"), brush, pixelsPerDip);
+                dc.DrawText(hexByte, new Point(x, y));
+
+                x += _charWidth * 3;
+                if ((i + 1) % 8 == 0)
+                    x += _charWidth;
             }
+
+            // Draw ASCII row
+            var asciiText = CreateFormattedText(row.AsciiText, _asciiBrush!, pixelsPerDip);
+            dc.DrawText(asciiText, new Point(asciiStart, y));
+
+            y += _lineHeight;
         }
 
-        // Add the visual to a host
-        var host = new VisualHost(drawingVisual);
-        HexCanvas.Children.Add(host);
+        if (_horizontalOffset > 0)
+            dc.Pop();
     }
 
     private FormattedText CreateFormattedText(string text, Brush foreground, double pixelsPerDip)
@@ -390,7 +679,7 @@ public partial class HexEditorControl : UserControl
             CultureInfo.CurrentCulture,
             FlowDirection.LeftToRight,
             _typeface,
-            HexFontSize,
+            _hexFontSize,
             foreground,
             pixelsPerDip);
     }
@@ -605,7 +894,9 @@ public partial class HexEditorControl : UserControl
         if (_searchResultIndex < 0 || _searchResultIndex >= _searchResults.Count) return;
 
         _selectedOffset = _searchResults[_searchResultIndex];
+        _selectionAnchorOffset = _selectedOffset;
         EnsureOffsetVisible(_selectedOffset);
+        UpdateDataInspector();
         HexSearchStatus.Text = _searchResultsTruncated
             ? $"{_searchResultIndex + 1} of {_searchResults.Count:N0} (truncated)"
             : $"{_searchResultIndex + 1} of {_searchResults.Count:N0}";

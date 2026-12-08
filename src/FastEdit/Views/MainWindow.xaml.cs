@@ -519,9 +519,21 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    // --- Go To Line Dialog ---
+    // --- Go To Line / Offset Dialog ---
     private void OnGoToLineRequested(int currentLine)
     {
+        if (_viewModel?.SelectedTab?.Mode == FileOpenMode.Binary)
+        {
+            FindActiveHexEditor()?.ShowGoToOffset();
+            return;
+        }
+
+        if (_viewModel?.SelectedTab?.Mode == FileOpenMode.LargeText)
+        {
+            FindActiveLargeFileViewer()?.ShowFindBar(focusSearch: false);
+            return;
+        }
+
         var dialog = new GoToLineDialog(currentLine, _dialogService);
         dialog.Owner = this;
         if (dialog.ShowDialog() == true && dialog.LineNumber > 0)
@@ -746,6 +758,31 @@ public partial class MainWindow : FluentWindow
     // --- Compare Files ---
     private void OnCompareFilesRequested()
     {
+        var openTextTabs = _viewModel?.Tabs.Where(t => t.Mode == FileOpenMode.Text).ToList()
+            ?? new List<EditorTabViewModel>();
+
+        if (openTextTabs.Count >= 2)
+        {
+            var choice = _dialogService.ShowMessage(
+                "Compare two currently open tabs?\n\nChoose Yes to compare open tabs, or No to browse files on disk.",
+                "Compare Files",
+                DialogButtons.YesNoCancel,
+                DialogIcon.Question);
+
+            if (choice == Services.Interfaces.DialogResult.Cancel)
+                return;
+
+            if (choice == Services.Interfaces.DialogResult.Yes)
+            {
+                var left = _viewModel?.SelectedTab is { Mode: FileOpenMode.Text } selected
+                    ? selected
+                    : openTextTabs[0];
+                var right = openTextTabs.First(t => !ReferenceEquals(t, left));
+                OpenCompareTabsWindow(openTextTabs, left, right);
+                return;
+            }
+        }
+
         var fileNames = _dialogService.ShowOpenFilesDialog();
         if (fileNames.Length == 0) return;
 
@@ -763,7 +800,28 @@ public partial class MainWindow : FluentWindow
         {
             Owner = this
         };
+        if (openTextTabs.Count >= 2)
+            compareWindow.ConfigureOpenTabs(openTextTabs);
         compareWindow.CompareFiles(selection.LeftPath, selection.RightPath);
+        compareWindow.Show();
+    }
+
+    private void OpenCompareTabsWindow(
+        IReadOnlyList<EditorTabViewModel> openTabs,
+        EditorTabViewModel left,
+        EditorTabViewModel right)
+    {
+        var compareWindow = new CompareFilesWindow(_fileSystemService)
+        {
+            Owner = this
+        };
+        compareWindow.ConfigureOpenTabs(openTabs, left, right);
+        compareWindow.CompareTexts(
+            left.Content,
+            right.Content,
+            left.FileName,
+            right.FileName,
+            !string.IsNullOrEmpty(left.SyntaxLanguage) ? left.SyntaxLanguage : right.SyntaxLanguage);
         compareWindow.Show();
     }
 

@@ -16,28 +16,41 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Viewer + scrollbar -->
+        <!-- Viewer + scrollbars -->
         <Grid Grid.Row="0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
 
-            <Border x:Name="RenderHost" Grid.Column="0"
+            <Border x:Name="RenderHost" Grid.Column="0" Grid.Row="0"
                     Background="{DynamicResource EditorBackgroundBrush}"
                     SizeChanged="RenderHost_SizeChanged"
                     MouseWheel="RenderHost_MouseWheel"
+                    MouseLeftButtonDown="RenderHost_MouseLeftButtonDown"
+                    MouseMove="RenderHost_MouseMove"
+                    MouseLeftButtonUp="RenderHost_MouseLeftButtonUp"
+                    Cursor="IBeam"
                     Focusable="True"
                     ClipToBounds="True"/>
 
-            <ScrollBar x:Name="VScroll" Grid.Column="1" Orientation="Vertical"
+            <ScrollBar x:Name="VScroll" Grid.Column="1" Grid.Row="0" Orientation="Vertical"
                        Width="16" Minimum="0" Maximum="100" Value="0"
                        SmallChange="1" LargeChange="10"
                        Scroll="VScroll_Scroll"/>
 
+            <ScrollBar x:Name="HScroll" Grid.Column="0" Grid.Row="1" Orientation="Horizontal"
+                       Height="16" Minimum="0" Maximum="0" Value="0"
+                       SmallChange="4" LargeChange="20"
+                       Scroll="HScroll_Scroll"/>
+
             <!-- Find and Go To overlay -->
             <Border x:Name="FindBar"
-                    Grid.Column="0"
+                    Grid.Column="0" Grid.Row="0"
                     HorizontalAlignment="Right"
                     VerticalAlignment="Top"
                     Background="{DynamicResource PanelBackgroundBrush}"
@@ -57,6 +70,8 @@
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="4"/>
                             <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="4"/>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="8"/>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="6"/>
@@ -67,6 +82,7 @@
                                  Grid.Column="0"
                                  Style="{StaticResource FastEditSearchTextBoxStyle}"
                                  KeyDown="FindBox_KeyDown"
+                                 TextChanged="FindBox_TextChanged"
                                  ToolTip="Find (Enter = next, Shift+Enter = previous, Esc = close)"/>
 
                         <CheckBox x:Name="CaseSensitiveBox"
@@ -74,9 +90,20 @@
                                   Content="Aa"
                                   Foreground="{DynamicResource WindowForegroundBrush}"
                                   VerticalAlignment="Center"
+                                  Checked="SearchOption_Changed"
+                                  Unchecked="SearchOption_Changed"
                                   ToolTip="Match case"/>
 
-                        <Button Grid.Column="4"
+                        <CheckBox x:Name="RegexBox"
+                                  Grid.Column="4"
+                                  Content=".*"
+                                  Foreground="{DynamicResource WindowForegroundBrush}"
+                                  VerticalAlignment="Center"
+                                  Checked="SearchOption_Changed"
+                                  Unchecked="SearchOption_Changed"
+                                  ToolTip="Use regular expression"/>
+
+                        <Button Grid.Column="6"
                                 Style="{StaticResource FastEditSearchButtonStyle}"
                                 Click="FindPrev_Click"
                                 ToolTip="Previous (Shift+Enter)">
@@ -87,7 +114,7 @@
                                   StrokeEndLineCap="Round"/>
                         </Button>
 
-                        <Button Grid.Column="6"
+                        <Button Grid.Column="8"
                                 Style="{StaticResource FastEditSearchButtonStyle}"
                                 Click="FindNext_Click"
                                 ToolTip="Next (Enter)">
@@ -98,7 +125,7 @@
                                   StrokeEndLineCap="Round"/>
                         </Button>
 
-                        <Button Grid.Column="8"
+                        <Button Grid.Column="10"
                                 Style="{StaticResource FastEditSearchButtonStyle}"
                                 Width="24"
                                 Height="24"
@@ -112,7 +139,7 @@
                         </Button>
 
                         <TextBlock x:Name="FindStatusText"
-                                   Grid.Column="10"
+                                   Grid.Column="12"
                                    VerticalAlignment="Center"
                                    Foreground="{DynamicResource TabForegroundBrush}"
                                    FontSize="11"/>

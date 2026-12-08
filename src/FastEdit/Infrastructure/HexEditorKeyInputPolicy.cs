@@ -35,17 +35,38 @@ public static class HexEditorKeyInputPolicy
         if (key == Key.F && modifiers == ModifierKeys.Control)
             return HexEditorKeyDecision.ShowSearch();
 
+        if (key == Key.G && modifiers == ModifierKeys.Control)
+            return HexEditorKeyDecision.ShowGoToOffset();
+
         if (key == Key.Escape && isSearchVisible)
             return HexEditorKeyDecision.HideSearch();
 
-        if (!isEditorInputSource || !hasSelection)
+        if (!isEditorInputSource)
             return HexEditorKeyDecision.None;
 
-        if (TryGetNibble(key, out var nibble))
+        if (key == Key.Z && modifiers == ModifierKeys.Control)
+            return HexEditorKeyDecision.Undo();
+
+        if (key == Key.Y && modifiers == ModifierKeys.Control)
+            return HexEditorKeyDecision.Redo();
+
+        if (key == Key.Tab && modifiers == ModifierKeys.None)
+            return HexEditorKeyDecision.TogglePane();
+
+        if (!hasSelection)
+            return HexEditorKeyDecision.None;
+
+        if (key == Key.C && modifiers == ModifierKeys.Control)
+            return HexEditorKeyDecision.CopyHex();
+
+        if (key == Key.C && modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+            return HexEditorKeyDecision.CopyText();
+
+        if (modifiers == ModifierKeys.None && TryGetNibble(key, out var nibble))
             return HexEditorKeyDecision.EditNibble(nibble);
 
         return TryGetNavigationOffset(key, modifiers, selectedOffset, bufferLength, bytesPerRow, visibleRows, out var nextOffset)
-            ? HexEditorKeyDecision.MoveSelection(nextOffset)
+            ? HexEditorKeyDecision.MoveSelection(nextOffset, modifiers.HasFlag(ModifierKeys.Shift))
             : HexEditorKeyDecision.None;
     }
 
@@ -97,20 +118,37 @@ internal readonly record struct NavigationContext(
     int BytesPerRow,
     int VisibleRows);
 
-public readonly record struct HexEditorKeyDecision(HexEditorKeyAction Action, int Nibble, long Offset)
+public readonly record struct HexEditorKeyDecision(
+    HexEditorKeyAction Action,
+    int Nibble,
+    long Offset,
+    bool ExtendSelection = false)
 {
     public static HexEditorKeyDecision None => new(HexEditorKeyAction.None, -1, -1);
     public static HexEditorKeyDecision ShowSearch() => new(HexEditorKeyAction.ShowSearch, -1, -1);
+    public static HexEditorKeyDecision ShowGoToOffset() => new(HexEditorKeyAction.ShowGoToOffset, -1, -1);
     public static HexEditorKeyDecision HideSearch() => new(HexEditorKeyAction.HideSearch, -1, -1);
+    public static HexEditorKeyDecision Undo() => new(HexEditorKeyAction.Undo, -1, -1);
+    public static HexEditorKeyDecision Redo() => new(HexEditorKeyAction.Redo, -1, -1);
+    public static HexEditorKeyDecision TogglePane() => new(HexEditorKeyAction.TogglePane, -1, -1);
+    public static HexEditorKeyDecision CopyHex() => new(HexEditorKeyAction.CopyHex, -1, -1);
+    public static HexEditorKeyDecision CopyText() => new(HexEditorKeyAction.CopyText, -1, -1);
     public static HexEditorKeyDecision EditNibble(int nibble) => new(HexEditorKeyAction.EditNibble, nibble, -1);
-    public static HexEditorKeyDecision MoveSelection(long offset) => new(HexEditorKeyAction.MoveSelection, -1, offset);
+    public static HexEditorKeyDecision MoveSelection(long offset, bool extendSelection = false) =>
+        new(HexEditorKeyAction.MoveSelection, -1, offset, extendSelection);
 }
 
 public enum HexEditorKeyAction
 {
     None,
     ShowSearch,
+    ShowGoToOffset,
     HideSearch,
+    Undo,
+    Redo,
+    TogglePane,
+    CopyHex,
+    CopyText,
     EditNibble,
     MoveSelection,
 }

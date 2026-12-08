@@ -61,6 +61,33 @@ public class HexEditorKeyInputPolicyTests
         Assert.Equal(expectedOffset, decision.Offset);
     }
 
+    [Theory]
+    [InlineData(Key.G, ModifierKeys.Control, HexEditorKeyAction.ShowGoToOffset)]
+    [InlineData(Key.Z, ModifierKeys.Control, HexEditorKeyAction.Undo)]
+    [InlineData(Key.Y, ModifierKeys.Control, HexEditorKeyAction.Redo)]
+    [InlineData(Key.Tab, ModifierKeys.None, HexEditorKeyAction.TogglePane)]
+    [InlineData(Key.C, ModifierKeys.Control, HexEditorKeyAction.CopyHex)]
+    [InlineData(Key.C, ModifierKeys.Control | ModifierKeys.Shift, HexEditorKeyAction.CopyText)]
+    public void Decide_ExtendedHexCommands_ReturnExpectedAction(
+        Key key,
+        ModifierKeys modifiers,
+        HexEditorKeyAction expected)
+    {
+        var decision = Decide(key, modifiers);
+
+        Assert.Equal(expected, decision.Action);
+    }
+
+    [Fact]
+    public void Decide_ShiftNavigation_ExtendsSelection()
+    {
+        var decision = Decide(Key.Right, ModifierKeys.Shift);
+
+        Assert.Equal(HexEditorKeyAction.MoveSelection, decision.Action);
+        Assert.Equal(11, decision.Offset);
+        Assert.True(decision.ExtendSelection);
+    }
+
     private static HexEditorKeyDecision Decide(
         Key key,
         ModifierKeys modifiers,

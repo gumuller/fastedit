@@ -300,6 +300,11 @@ public partial class MainViewModel : ObservableObject
     private void GoToLine()
     {
         if (SelectedTab == null) return;
+        if (SelectedTab.Mode == FileOpenMode.Binary || SelectedTab.Mode == FileOpenMode.LargeText)
+        {
+            GoToLineRequested?.Invoke(SelectedTab.Line);
+            return;
+        }
         if (!IsTextCommandAvailable()) return;
         GoToLineRequested?.Invoke(SelectedTab.Line);
     }
