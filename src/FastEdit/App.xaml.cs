@@ -48,19 +48,32 @@ public partial class App : Application
 
         _singleInstanceIpc = ipc;
 
-        // Global exception handlers for debugging
+        // Global exception handlers with persistent crash logs
         DispatcherUnhandledException += (s, args) =>
         {
-            System.Diagnostics.Trace.TraceError($"Unhandled UI exception: {args.Exception}");
-            MessageBox.Show($"Error: {args.Exception.Message}\n\n{args.Exception.StackTrace}",
-                "FastEdit Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            Trace.TraceError($"Unhandled UI exception: {args.Exception}");
+            var logPath = CrashLogWriter.Write(args.Exception, "UI");
+
+            if (CrashLogWriter.IsFatal(args.Exception))
+            {
+                args.Handled = false;
+                return;
+            }
+
+            var detail = logPath != null
+                ? $"{args.Exception.Message}\n\nDetails were written to:\n{logPath}"
+                : args.Exception.Message;
+            MessageBox.Show(detail, "FastEdit Error", MessageBoxButton.OK, MessageBoxImage.Error);
             args.Handled = true;
         };
 
         AppDomain.CurrentDomain.UnhandledException += (s, args) =>
         {
             if (args.ExceptionObject is Exception ex)
-                System.Diagnostics.Trace.TraceError($"Unhandled domain exception: {ex}");
+            {
+                Trace.TraceError($"Unhandled domain exception: {ex}");
+                CrashLogWriter.Write(ex, "AppDomain");
+            }
         };
 
         _host = Host.CreateDefaultBuilder()

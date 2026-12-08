@@ -818,16 +818,27 @@ public partial class EditorHost : UserControl
     {
         if (!IsActiveEditorHost()) return;
 
+        if (!IsTextMode(_currentVm))
+        {
+            SetStatus("Printing is only supported in Text mode.");
+            return;
+        }
+
         var printDialog = new System.Windows.Controls.PrintDialog();
         if (printDialog.ShowDialog() != true) return;
 
         var flowDoc = new System.Windows.Documents.FlowDocument(
             new System.Windows.Documents.Paragraph(
-                new System.Windows.Documents.Run(TextEditor.Text)));
-        flowDoc.FontFamily = TextEditor.FontFamily;
-        flowDoc.FontSize = TextEditor.FontSize;
-        flowDoc.PagePadding = new Thickness(50);
-        flowDoc.ColumnWidth = double.PositiveInfinity;
+                new System.Windows.Documents.Run(TextEditor.Text)))
+        {
+            FontFamily = TextEditor.FontFamily,
+            FontSize = TextEditor.FontSize,
+            Foreground = Brushes.Black,
+            Background = Brushes.White,
+            PagePadding = new Thickness(50),
+            PageWidth = printDialog.PrintableAreaWidth,
+            ColumnWidth = printDialog.PrintableAreaWidth
+        };
 
         var title = _currentVm?.FileName ?? "Untitled";
         printDialog.PrintDocument(

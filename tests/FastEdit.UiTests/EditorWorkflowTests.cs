@@ -206,6 +206,79 @@ public sealed class EditorWorkflowTests
             "Crash recovery did not restore and save the autosaved content.");
     }
 
+    [Fact]
+    [Trait("Category", "E2E")]
+    public void Settings_Shortcut_CtrlComma_Opens_Settings_Window()
+    {
+        using var app = new DesktopApp(_output);
+        var path = app.CreateFile("shortcut.txt", "hello");
+        app.Start(path);
+        app.WaitForEditor(Path.GetFileName(path));
+        app.FocusEditor();
+
+        DesktopApp.Shortcut(VirtualKeyShort.CONTROL, VirtualKeyShort.OEM_COMMA);
+        var settingsWindow = app.Find("SettingsWindow");
+        Assert.NotNull(settingsWindow);
+
+        Keyboard.Type(VirtualKeyShort.ESCAPE);
+        app.FocusEditor();
+        app.Close();
+    }
+
+    [Fact]
+    [Trait("Category", "E2E")]
+    public void Tab_Switch_Preserves_Per_Tab_Undo_History()
+    {
+        using var app = new DesktopApp(_output);
+        var first = app.CreateFile("undo-one.txt", "original-one");
+        var second = app.CreateFile("undo-two.txt", "original-two");
+        app.Start(first, second);
+        app.WaitForEditor(Path.GetFileName(second));
+
+        // Edit second tab (single contiguous word = 1 AvalonEdit undo step)
+        app.FocusEditor();
+        DesktopApp.Shortcut(VirtualKeyShort.CONTROL, VirtualKeyShort.END);
+        Keyboard.Type("edited");
+
+        // Switch to first tab via Ctrl+1, then back to second tab via Ctrl+2
+        DesktopApp.Shortcut(VirtualKeyShort.CONTROL, VirtualKeyShort.KEY_1);
+        app.WaitForEditor(Path.GetFileName(first));
+        DesktopApp.Shortcut(VirtualKeyShort.CONTROL, VirtualKeyShort.KEY_2);
+        app.WaitForEditor(Path.GetFileName(second));
+
+        // Undo should still revert the edit on tab 2
+        app.FocusEditor();
+        DesktopApp.Shortcut(VirtualKeyShort.CONTROL, VirtualKeyShort.KEY_Z);
+        app.Save();
+        DesktopApp.Until(() => File.ReadAllText(second) == "original-two",
+            "Per-tab undo history was lost after switching tabs.");
+        app.Close();
+    }
+
+    [Fact]
+    [Trait("Category", "E2E")]
+    public void Second_Launch_Forwards_File_To_Existing_Window()
+    {
+        using var app = new DesktopApp(_output);
+        var first = app.CreateFile("ipc-first.txt", "first");
+        var second = app.CreateFile("ipc-second.txt", "second");
+        app.Start(first);
+        app.WaitForEditor(Path.GetFileName(first));
+
+        var startInfo = new System.Diagnostics.ProcessStartInfo(app.ExecutablePath)
+        {
+            WorkingDirectory = Path.GetDirectoryName(app.ExecutablePath)!,
+            UseShellExecute = false
+        };
+        startInfo.ArgumentList.Add(second);
+        using var forwarder = System.Diagnostics.Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Could not launch forwarding process.");
+
+        Assert.True(forwarder.WaitForExit(15_000), "Forwarding FastEdit process did not exit after IPC handoff.");
+        app.WaitForEditor(Path.GetFileName(second));
+        app.Close();
+    }
+
     private static bool HasPublishedAutoSave(string directory, string filePath, int expectedCursorOffset)
     {
         if (!Directory.Exists(directory))
