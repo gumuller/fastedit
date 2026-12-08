@@ -69,4 +69,39 @@ public class BreadcrumbHelperTests
             ],
             breadcrumbs);
     }
+
+    [Fact]
+    public void GetBreadcrumbs_CSharp_DoesNotTreatControlFlowAsMethodsAndHandlesBlockComments()
+    {
+        var text = """
+            class Sample {
+                /*
+                 * fake { brace in block comment
+                 */
+                void Execute() {
+                    string escaped = "a\\";
+                    string verbatim = @"hello {";
+                    if (true) {
+                        for (int i = 0; i < 3; i++) {
+                            Console.WriteLine(i);
+                        }
+                    }
+                }
+            }
+            """;
+
+        var fromString = BreadcrumbHelper.GetBreadcrumbs(text, caretLine: 10, language: "C#");
+        var fromDoc = BreadcrumbHelper.GetBreadcrumbs(
+            new ICSharpCode.AvalonEdit.Document.TextDocument(text),
+            caretLine: 10,
+            language: "C#");
+
+        var expected = new[]
+        {
+            new BreadcrumbHelper.BreadcrumbItem("Sample", "class", 1),
+            new BreadcrumbHelper.BreadcrumbItem("Execute", "method", 5)
+        };
+        Assert.Equal(expected, fromString);
+        Assert.Equal(expected, fromDoc);
+    }
 }

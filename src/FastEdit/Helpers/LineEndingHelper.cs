@@ -34,10 +34,15 @@ public static class LineEndingHelper
             {
                 hasLF = true;
             }
+            else
+            {
+                continue;
+            }
+
+            if ((hasCRLF ? 1 : 0) + (hasLF ? 1 : 0) + (hasCR ? 1 : 0) > 1)
+                return LineEndingType.Mixed;
         }
 
-        int types = (hasCRLF ? 1 : 0) + (hasLF ? 1 : 0) + (hasCR ? 1 : 0);
-        if (types > 1) return LineEndingType.Mixed;
         if (hasLF) return LineEndingType.LF;
         if (hasCR) return LineEndingType.CR;
         return LineEndingType.CRLF;

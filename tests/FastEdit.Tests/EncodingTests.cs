@@ -175,6 +175,43 @@ public class EncodingTests
         finally { File.Delete(path); }
     }
 
+    [Fact]
+    public async Task ReadAndWrite_BomlessUtf16Le_RoundTripsWithoutAddingBom()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            var utf16NoBom = new UnicodeEncoding(bigEndian: false, byteOrderMark: false);
+            await _fileService.WriteFileWithEncodingAsync(path, "Hello UTF-16 without BOM", utf16NoBom, writeBom: false);
+
+            var rawBytes = await File.ReadAllBytesAsync(path);
+            Assert.False(rawBytes.Length >= 2 && rawBytes[0] == 0xFF && rawBytes[1] == 0xFE);
+
+            var read = await _fileService.ReadFileWithEncodingAsync(path);
+            Assert.Equal("Hello UTF-16 without BOM", read.Content);
+            Assert.False(read.HasBom);
+            Assert.Equal("utf-16", read.Encoding.WebName);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task WriteFileWithEncodingAsync_AtomicSaveLeavesNoTempFiles()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var path = Path.Combine(dir, "doc.txt");
+            await _fileService.WriteFileWithEncodingAsync(path, "v1", new UTF8Encoding(false), writeBom: false);
+            await _fileService.WriteFileWithEncodingAsync(path, "v2 updated", new UTF8Encoding(false), writeBom: false);
+
+            Assert.Equal("v2 updated", await File.ReadAllTextAsync(path));
+            Assert.Single(Directory.GetFiles(dir));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
     private static string CreateTempFile(string content, Encoding encoding)
     {
         var path = Path.GetTempFileName();

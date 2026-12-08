@@ -15,10 +15,22 @@ public partial class DocumentMapControl : UserControl
     private TextEditor? _editor;
     private bool _isDragging;
     private DrawingVisual? _mapVisual;
+    private double _renderedHeight;
+    private readonly System.Windows.Threading.DispatcherTimer _debounceTimer;
 
     public DocumentMapControl()
     {
         InitializeComponent();
+        _debounceTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(150)
+        };
+        _debounceTimer.Tick += (_, _) =>
+        {
+            _debounceTimer.Stop();
+            UpdateMap();
+        };
+        SizeChanged += (_, _) => UpdateMap();
     }
 
     public void AttachEditor(TextEditor editor)
@@ -38,6 +50,7 @@ public partial class DocumentMapControl : UserControl
 
     public void DetachEditor()
     {
+        _debounceTimer.Stop();
         if (_editor != null)
         {
             _editor.TextArea.TextView.ScrollOffsetChanged -= OnScrollChanged;
@@ -45,16 +58,25 @@ public partial class DocumentMapControl : UserControl
             _editor = null;
         }
         MapCanvas.Children.Clear();
+        _renderedHeight = 0;
     }
 
+    public void RefreshTheme() => UpdateMap();
+
     private void OnScrollChanged(object? sender, EventArgs e) => UpdateViewport();
-    private void OnTextChanged(object? sender, EventArgs e) => UpdateMap();
+
+    private void OnTextChanged(object? sender, EventArgs e)
+    {
+        _debounceTimer.Stop();
+        _debounceTimer.Start();
+    }
 
     private void UpdateMap()
     {
         if (_editor == null) return;
 
         MapCanvas.Children.Clear();
+        _renderedHeight = 0;
 
         var doc = _editor.Document;
         if (doc.TextLength == 0) return;
@@ -69,8 +91,6 @@ public partial class DocumentMapControl : UserControl
         using (var ctx = visual.RenderOpen())
         {
             double y = 0;
-            var typeface = new Typeface(new FontFamily("Consolas"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
-
             int lineCount = doc.LineCount;
             int step = Math.Max(1, lineCount / 500); // limit rendering for very large files
 
@@ -96,6 +116,8 @@ public partial class DocumentMapControl : UserControl
                 }
                 y += fontSize;
             }
+
+            _renderedHeight = y;
         }
 
         var host = new DocumentMapVisualHost(visual);
@@ -150,8 +172,9 @@ public partial class DocumentMapControl : UserControl
     {
         if (_editor == null || ActualHeight <= 0) return;
 
-        double fraction = pos.Y / ActualHeight;
-        int targetLine = Math.Clamp((int)(fraction * _editor.Document.LineCount), 1, _editor.Document.LineCount);
+        double effectiveHeight = _renderedHeight > 0 ? Math.Min(_renderedHeight, ActualHeight) : ActualHeight;
+        double fraction = Math.Clamp(pos.Y / effectiveHeight, 0.0, 1.0);
+        int targetLine = Math.Clamp((int)(fraction * _editor.Document.LineCount) + 1, 1, _editor.Document.LineCount);
         _editor.ScrollToLine(targetLine);
     }
 }

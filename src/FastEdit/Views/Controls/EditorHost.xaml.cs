@@ -36,8 +36,8 @@ public partial class EditorHost : UserControl
     private BracketHighlightRenderer? _bracketRenderer;
     private IndentGuideRenderer? _indentGuideRenderer;
     private OccurrenceHighlightRenderer? _occurrenceRenderer;
+    private BookmarkMargin? _bookmarkMargin;
     private readonly FileWatcherService _fileWatcher = new();
-    private readonly List<int> _bookmarks = new();
     private System.Windows.Threading.DispatcherTimer? _foldingTimer;
     private CompletionWindow? _completionWindow;
     private System.Windows.Threading.DispatcherTimer? _breadcrumbTimer;
@@ -54,9 +54,13 @@ public partial class EditorHost : UserControl
     private MainViewModel? _mainViewModel;
     private Dictionary<int, Models.LineFilterResult> _filterCache = new();
     private bool _isFilterFoldingActive;
+    private EditorTabViewModel? _lastFoldedVm;
+    private long _lastFoldedMutationVersion = -1;
     private readonly LineFilterRefreshCoordinator _filterRefreshCoordinator =
         new(TimeSpan.FromMilliseconds(150));
     private readonly EditorExternalReloadCoordinator _externalReloadCoordinator;
+    private readonly DebouncedActionCoordinator _externalWarningDebouncer =
+        new(TimeSpan.FromMilliseconds(250));
     private bool _isRuntimeAttached;
     private bool _isPlayingBackMacro;
     private EditorTabViewModel? _pendingStateRestoreVm;
@@ -237,6 +241,14 @@ public partial class EditorHost : UserControl
         ApplyEditorThemeBrushes();
         ApplyEditorSettings();
 
+        // Install bookmark gutter margin
+        if (_bookmarkMargin == null)
+        {
+            _bookmarkMargin = new BookmarkMargin();
+            _bookmarkMargin.LineClicked += ToggleBookmarkAtLine;
+            TextEditor.TextArea.LeftMargins.Insert(0, _bookmarkMargin);
+        }
+
         // Install bracket highlight renderer
         _bracketRenderer ??= new BracketHighlightRenderer(TextEditor);
         if (!TextEditor.TextArea.TextView.BackgroundRenderers.Contains(_bracketRenderer))
@@ -334,6 +346,7 @@ public partial class EditorHost : UserControl
 
         _filterRefreshCoordinator.Cancel();
         _externalReloadCoordinator.Cancel();
+        _externalWarningDebouncer.Cancel();
         _fileWatcher.StopWatching();
         _fileWatcher.FileChanged -= OnFileWatcherChanged;
         if (_lineFilterService != null)
@@ -445,14 +458,22 @@ public partial class EditorHost : UserControl
         {
             case nameof(MainViewModel.IsWordWrapEnabled):
                 TextEditor.WordWrap = vm.IsWordWrapEnabled;
+                if (SplitEditor != null) SplitEditor.WordWrap = vm.IsWordWrapEnabled;
                 break;
             case nameof(MainViewModel.IsWhitespaceVisible):
                 TextEditor.Options.ShowTabs = vm.IsWhitespaceVisible;
                 TextEditor.Options.ShowSpaces = vm.IsWhitespaceVisible;
                 TextEditor.Options.ShowEndOfLine = vm.IsWhitespaceVisible;
+                if (SplitEditor != null)
+                {
+                    SplitEditor.Options.ShowTabs = vm.IsWhitespaceVisible;
+                    SplitEditor.Options.ShowSpaces = vm.IsWhitespaceVisible;
+                    SplitEditor.Options.ShowEndOfLine = vm.IsWhitespaceVisible;
+                }
                 break;
             case nameof(MainViewModel.EditorFontSize):
                 TextEditor.FontSize = vm.EditorFontSize;
+                if (SplitEditor != null) SplitEditor.FontSize = vm.EditorFontSize;
                 break;
             case nameof(MainViewModel.IsFoldingEnabled):
                 if (vm.IsFoldingEnabled && GetCurrentFeatureGate().FoldingEnabled)
@@ -1033,19 +1054,58 @@ public partial class EditorHost : UserControl
         var vm = _currentVm;
         if (!IsTextMode(vm) || !GetCurrentFeatureGate().FoldingEnabled) return;
         _foldingManager = FoldingHelper.Install(TextEditor, vm.SyntaxLanguage);
+        RestoreCollapsedFolds(vm);
+        _lastFoldedVm = vm;
+        _lastFoldedMutationVersion = vm.UserMutationVersion;
     }
 
     private void UninstallFolding()
     {
+        SaveCollapsedFolds(_currentVm);
         FoldingHelper.Uninstall(TextEditor);
         _foldingManager = null;
+        _lastFoldedVm = null;
+        _lastFoldedMutationVersion = -1;
     }
 
     private void UpdateFoldings()
     {
         if (_isFilterFoldingActive) return;
         if (_foldingManager == null || _currentVm == null) return;
+        if (ReferenceEquals(_lastFoldedVm, _currentVm) &&
+            _lastFoldedMutationVersion == _currentVm.UserMutationVersion)
+        {
+            return;
+        }
+
         FoldingHelper.Update(_foldingManager, _currentVm.SyntaxLanguage, TextEditor.Document);
+        _lastFoldedVm = _currentVm;
+        _lastFoldedMutationVersion = _currentVm.UserMutationVersion;
+    }
+
+    private void SaveCollapsedFolds(EditorTabViewModel? vm)
+    {
+        if (vm == null || _foldingManager == null || _isFilterFoldingActive)
+            return;
+
+        vm.CollapsedFoldOffsets.Clear();
+        foreach (var section in _foldingManager.AllFoldings)
+        {
+            if (section.IsFolded)
+                vm.CollapsedFoldOffsets.Add(section.StartOffset);
+        }
+    }
+
+    private void RestoreCollapsedFolds(EditorTabViewModel vm)
+    {
+        if (_foldingManager == null || vm.CollapsedFoldOffsets.Count == 0)
+            return;
+
+        foreach (var section in _foldingManager.AllFoldings)
+        {
+            if (vm.CollapsedFoldOffsets.Contains(section.StartOffset))
+                section.IsFolded = true;
+        }
     }
 
     // --- Line Filters ---
@@ -1220,34 +1280,77 @@ public partial class EditorHost : UserControl
     private void OnToggleBookmark()
     {
         if (!IsActiveEditorHost() || !IsTextMode(_currentVm)) return;
-        int line = TextEditor.TextArea.Caret.Line;
-        if (_bookmarks.Contains(line))
-            _bookmarks.Remove(line);
-        else
-            _bookmarks.Add(line);
+        ToggleBookmarkAtLine(TextEditor.TextArea.Caret.Line);
+    }
 
-        _bookmarks.Sort();
-        SetStatus(_bookmarks.Contains(line)
-            ? $"Bookmark set at line {line}"
-            : $"Bookmark removed from line {line}");
+    private void ToggleBookmarkAtLine(int lineNumber)
+    {
+        var vm = _currentVm;
+        if (!IsTextMode(vm) || TextEditor.Document == null) return;
+        if (lineNumber < 1 || lineNumber > TextEditor.Document.LineCount) return;
+
+        PruneDeletedBookmarks(vm);
+
+        var existing = vm.BookmarkAnchors.FirstOrDefault(a => !a.IsDeleted && a.Line == lineNumber);
+        if (existing != null)
+        {
+            vm.BookmarkAnchors.Remove(existing);
+            SetStatus($"Bookmark removed from line {lineNumber}");
+        }
+        else
+        {
+            var docLine = TextEditor.Document.GetLineByNumber(lineNumber);
+            var anchor = TextEditor.Document.CreateAnchor(docLine.Offset);
+            anchor.SurviveDeletion = false;
+            vm.BookmarkAnchors.Add(anchor);
+            SetStatus($"Bookmark set at line {lineNumber}");
+        }
+
+        _bookmarkMargin?.SetBookmarks(vm.BookmarkAnchors.ToList());
     }
 
     private void OnNextBookmark()
     {
-        if (!IsActiveEditorHost() || _bookmarks.Count == 0) return;
+        if (!IsActiveEditorHost() || !IsTextMode(_currentVm)) return;
+        var lines = GetBookmarkedLines(_currentVm);
+        if (lines.Count == 0) return;
+
         int currentLine = TextEditor.TextArea.Caret.Line;
-        var next = _bookmarks.FirstOrDefault(b => b > currentLine);
-        if (next == 0) next = _bookmarks[0]; // wrap around
+        var next = lines.FirstOrDefault(b => b > currentLine);
+        if (next == 0) next = lines[0]; // wrap around
         GoToLine(next);
     }
 
     private void OnPrevBookmark()
     {
-        if (!IsActiveEditorHost() || _bookmarks.Count == 0) return;
+        if (!IsActiveEditorHost() || !IsTextMode(_currentVm)) return;
+        var lines = GetBookmarkedLines(_currentVm);
+        if (lines.Count == 0) return;
+
         int currentLine = TextEditor.TextArea.Caret.Line;
-        var prev = _bookmarks.LastOrDefault(b => b < currentLine);
-        if (prev == 0) prev = _bookmarks[^1]; // wrap around
+        var prev = lines.LastOrDefault(b => b < currentLine);
+        if (prev == 0) prev = lines[^1]; // wrap around
         GoToLine(prev);
+    }
+
+    private static List<int> GetBookmarkedLines(EditorTabViewModel vm)
+    {
+        PruneDeletedBookmarks(vm);
+        return vm.BookmarkAnchors
+            .Where(a => !a.IsDeleted)
+            .Select(a => a.Line)
+            .Distinct()
+            .OrderBy(l => l)
+            .ToList();
+    }
+
+    private static void PruneDeletedBookmarks(EditorTabViewModel vm)
+    {
+        for (var i = vm.BookmarkAnchors.Count - 1; i >= 0; i--)
+        {
+            if (vm.BookmarkAnchors[i].IsDeleted)
+                vm.BookmarkAnchors.RemoveAt(i);
+        }
     }
 
     // --- Minimap ---
@@ -1267,24 +1370,98 @@ public partial class EditorHost : UserControl
         }
     }
 
-    // --- Auto-Reload / Log Tailing ---
+    // --- Auto-Reload / Log Tailing & External Change Notification ---
     private void UpdateAutoReload(bool enabled)
     {
         if (!IsActiveEditorHost()) return;
-        if (enabled && !string.IsNullOrEmpty(_currentVm?.FilePath))
-        {
-            _fileWatcher.StartWatching(_currentVm.FilePath);
-        }
-        else
-        {
+        if (!enabled)
             _externalReloadCoordinator.Cancel();
+
+        if (!string.IsNullOrEmpty(_currentVm?.FilePath) && IsTextMode(_currentVm))
+            _fileWatcher.StartWatching(_currentVm.FilePath);
+        else
             _fileWatcher.StopWatching();
-        }
     }
 
     private async void OnFileWatcherChanged(object? sender, string filePath)
     {
-        await _externalReloadCoordinator.NotifyAsync(filePath);
+        if (_mainViewModel?.IsAutoReloadEnabled == true)
+        {
+            await _externalReloadCoordinator.NotifyAsync(filePath);
+            return;
+        }
+
+        await NotifyExternalFileChangeAsync(filePath);
+    }
+
+    private Task NotifyExternalFileChangeAsync(string filePath)
+    {
+        return _externalWarningDebouncer.RunAsync(async cancellationToken =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await Dispatcher.InvokeAsync(async () =>
+            {
+                var vm = _currentVm;
+                if (!_isRuntimeAttached ||
+                    vm == null ||
+                    !IsTextMode(vm) ||
+                    vm.IsSaving ||
+                    string.IsNullOrEmpty(vm.FilePath) ||
+                    !string.Equals(vm.FilePath, filePath, StringComparison.OrdinalIgnoreCase) ||
+                    !File.Exists(filePath))
+                {
+                    return;
+                }
+
+                DateTime diskWriteTime;
+                try
+                {
+                    diskWriteTime = File.GetLastWriteTimeUtc(filePath);
+                }
+                catch
+                {
+                    return;
+                }
+
+                if (vm.LastKnownDiskWriteTimeUtc.HasValue && diskWriteTime <= vm.LastKnownDiskWriteTimeUtc.Value)
+                    return;
+
+                if (vm.LastNotifiedExternalWriteTimeUtc.HasValue && diskWriteTime <= vm.LastNotifiedExternalWriteTimeUtc.Value)
+                    return;
+
+                vm.LastNotifiedExternalWriteTimeUtc = diskWriteTime;
+                var message = vm.IsModified
+                    ? $"'{vm.FileName}' was modified outside FastEdit.\n\nReload from disk and discard your unsaved changes?"
+                    : $"'{vm.FileName}' was modified outside FastEdit.\n\nReload from disk?";
+
+                var choice = _dialogService?.ShowMessage(
+                    message,
+                    "File Changed Externally",
+                    DialogButtons.YesNo,
+                    DialogIcon.Warning);
+
+                if (choice == Services.Interfaces.DialogResult.Yes && _fileSystemService != null)
+                {
+                    try
+                    {
+                        var content = await _fileSystemService.ReadAllTextAsync(filePath);
+                        if (ReferenceEquals(_currentVm, vm))
+                        {
+                            vm.ReplaceContentFromDisk(content);
+                            SetStatus($"Reloaded: {vm.FileName}");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        SetStatus($"Could not reload {vm.FileName}: {ex.Message}");
+                    }
+                }
+                else
+                {
+                    SetStatus($"External change ignored: {vm.FileName}");
+                }
+            });
+        });
     }
 
     private EditorTabViewModel? ResolveAutoReloadTab(string filePath)
@@ -1349,6 +1526,8 @@ public partial class EditorHost : UserControl
             ApplyEditorThemeBrushes();
             ApplySearchPanelMarkerBrush();
             ApplySyntaxThemeColors(theme);
+            DocumentMap.RefreshTheme();
+            _bookmarkMargin?.InvalidateVisual();
             HexEditor.OnThemeChanged();
         });
     }
@@ -1496,6 +1675,8 @@ public partial class EditorHost : UserControl
     private void OnDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
         _externalReloadCoordinator.Cancel();
+        _externalWarningDebouncer.Cancel();
+        SaveCollapsedFolds(e.OldValue as EditorTabViewModel);
         var incomingVm = e.NewValue as EditorTabViewModel;
         EditorStateTransitionCoordinator.Transition(
             e.OldValue as EditorTabViewModel,
@@ -1524,29 +1705,37 @@ public partial class EditorHost : UserControl
         if (e.PropertyName == nameof(EditorTabViewModel.Content))
         {
             InvalidatePendingStateRestore();
-            if (IsTextMode(vm) && TextEditor.Text != vm.Content)
-                TextEditor.Text = vm.Content;
         }
         else if (e.PropertyName == nameof(EditorTabViewModel.Mode))
         {
             InvalidatePendingStateRestore();
             UpdateEditor(vm);
         }
+        else if (e.PropertyName == nameof(EditorTabViewModel.SyntaxLanguage) && IsTextMode(vm))
+        {
+            var featureGate = EditorFeatureGatePolicy.Create(vm.Mode, vm.FileSize);
+            ApplyTextFeatureGate(vm, featureGate);
+        }
     }
 
     private void ApplyEditorThemeBrushes()
     {
-        // Wire selection brushes
-        if (TryFindResource("EditorSelectionBackgroundBrush") is Brush selBg)
-            TextEditor.TextArea.SelectionBrush = selBg;
-        if (TryFindResource("EditorSelectionForegroundBrush") is Brush selFg)
-            TextEditor.TextArea.SelectionForeground = selFg;
+        ApplyBrushesToEditor(TextEditor);
+        if (SplitEditor != null)
+            ApplyBrushesToEditor(SplitEditor);
+    }
 
-        // Wire current-line highlight
+    private void ApplyBrushesToEditor(ICSharpCode.AvalonEdit.TextEditor editor)
+    {
+        if (TryFindResource("EditorSelectionBackgroundBrush") is Brush selBg)
+            editor.TextArea.SelectionBrush = selBg;
+        if (TryFindResource("EditorSelectionForegroundBrush") is Brush selFg)
+            editor.TextArea.SelectionForeground = selFg;
+
         if (TryFindResource("EditorCurrentLineBackgroundBrush") is Brush lineBg)
         {
-            TextEditor.TextArea.TextView.CurrentLineBackground = lineBg;
-            TextEditor.TextArea.TextView.CurrentLineBorder = new Pen(lineBg, 0);
+            editor.TextArea.TextView.CurrentLineBackground = lineBg;
+            editor.TextArea.TextView.CurrentLineBorder = new Pen(lineBg, 0);
         }
     }
 
@@ -1635,21 +1824,31 @@ public partial class EditorHost : UserControl
         Panel.SetZIndex(TextEditor, 1);
         Panel.SetZIndex(HexEditor, 0);
 
-        TextEditor.Text = vm.Content;
+        // Swap per-tab TextDocument in O(1) to preserve Undo/Redo, bookmarks, and avoid copying text
+        var doc = vm.GetOrCreateTextDocument();
+        if (!ReferenceEquals(TextEditor.Document, doc))
+        {
+            TextEditor.TextChanged -= TextEditor_TextChanged;
+            TextEditor.Document = doc;
+        }
+
+        if (SplitEditor != null && SplitEditor.Visibility == Visibility.Visible)
+            SyncSplitEditorFromPrimary();
+
         ApplyIndentSettings(vm);
         AttachTextEditorHandlers();
 
         var featureGate = EditorFeatureGatePolicy.Create(vm.Mode, vm.FileSize);
         ApplyTextFeatureGate(vm, featureGate);
         UpdateAutoReloadForTab(vm);
-        _bookmarks.Clear();
+        _bookmarkMargin?.SetBookmarks(vm.BookmarkAnchors.ToList());
     }
 
     private void ApplyIndentSettings(EditorTabViewModel vm)
     {
         var defaultUseTabs = _settingsService?.UseTabs ?? false;
         var defaultTabSize = _settingsService?.TabSize is > 0 and <= 16 ? _settingsService.TabSize : 4;
-        var indentResult = IndentDetector.Detect(vm.Content, defaultUseTabs, defaultTabSize);
+        var indentResult = IndentDetector.Detect(TextEditor.Document, defaultUseTabs, defaultTabSize);
         TextEditor.Options.ConvertTabsToSpaces = !indentResult.UseTabs;
         TextEditor.Options.IndentationSize = indentResult.IndentSize;
         vm.IndentInfo = indentResult.UseTabs ? "Tabs" : $"Spaces: {indentResult.IndentSize}";
@@ -1671,6 +1870,9 @@ public partial class EditorHost : UserControl
 
         if (featureGate.SyntaxHighlightingEnabled && _themeService?.CurrentTheme != null)
             ApplySyntaxThemeColors(_themeService.CurrentTheme);
+
+        if (SplitEditor != null && SplitEditor.Visibility == Visibility.Visible)
+            SplitEditor.SyntaxHighlighting = TextEditor.SyntaxHighlighting;
 
         ApplyEditorThemeBrushes();
         UpdateIndentGuides(_mainViewModel?.IsIndentGuidesEnabled == true);
@@ -1696,21 +1898,20 @@ public partial class EditorHost : UserControl
 
     private void UpdateAutoReloadForTab(EditorTabViewModel vm)
     {
-        if (_mainViewModel?.IsAutoReloadEnabled == true && !string.IsNullOrEmpty(vm.FilePath))
+        _externalReloadCoordinator.Cancel();
+        _externalWarningDebouncer.Cancel();
+        if (!string.IsNullOrEmpty(vm.FilePath))
             _fileWatcher.StartWatching(vm.FilePath);
         else
-        {
-            _externalReloadCoordinator.Cancel();
             _fileWatcher.StopWatching();
-        }
     }
 
     private async void TextEditor_TextChanged(object? sender, EventArgs e)
     {
         var vm = _currentVm;
-        if (IsTextMode(vm))
+        if (IsTextMode(vm) && !vm.IsUpdatingDocumentFromContent)
         {
-            vm.Content = TextEditor.Text;
+            vm.NotifyDocumentEdited();
 
             // Refresh filter cache if filters are active
             if (_isRuntimeAttached && _lineFilterService?.HasActiveFilters == true)
@@ -1790,17 +1991,28 @@ public partial class EditorHost : UserControl
         }
         else if (SplitEditor != null)
         {
-            // Share document between editors
-            SplitEditor.Document = TextEditor.Document;
-            SplitEditor.SyntaxHighlighting = TextEditor.SyntaxHighlighting;
-            SplitEditor.FontSize = TextEditor.FontSize;
-            SplitEditor.FontFamily = TextEditor.FontFamily;
-            SplitEditor.ShowLineNumbers = true;
-            SplitEditor.WordWrap = TextEditor.WordWrap;
+            SyncSplitEditorFromPrimary();
             SplitEditor.Visibility = Visibility.Visible;
             SplitSplitter.Visibility = Visibility.Visible;
             SplitRow.Height = new GridLength(1, GridUnitType.Star);
         }
+    }
+
+    private void SyncSplitEditorFromPrimary()
+    {
+        if (SplitEditor == null) return;
+        SplitEditor.Document = TextEditor.Document;
+        SplitEditor.SyntaxHighlighting = TextEditor.SyntaxHighlighting;
+        SplitEditor.FontSize = TextEditor.FontSize;
+        SplitEditor.FontFamily = TextEditor.FontFamily;
+        SplitEditor.ShowLineNumbers = true;
+        SplitEditor.WordWrap = TextEditor.WordWrap;
+        SplitEditor.Options.ShowTabs = TextEditor.Options.ShowTabs;
+        SplitEditor.Options.ShowSpaces = TextEditor.Options.ShowSpaces;
+        SplitEditor.Options.ShowEndOfLine = TextEditor.Options.ShowEndOfLine;
+        SplitEditor.Options.IndentationSize = TextEditor.Options.IndentationSize;
+        SplitEditor.Options.ConvertTabsToSpaces = TextEditor.Options.ConvertTabsToSpaces;
+        ApplyBrushesToEditor(SplitEditor);
     }
 
     // --- Indent Guides ---
@@ -1831,11 +2043,10 @@ public partial class EditorHost : UserControl
             return;
         }
 
-        var text = TextEditor.Text;
         var caretLine = TextEditor.TextArea.Caret.Line;
         var language = vm.SyntaxLanguage;
 
-        var items = BreadcrumbHelper.GetBreadcrumbs(text, caretLine, language);
+        var items = BreadcrumbHelper.GetBreadcrumbs(TextEditor.Document, caretLine, language);
 
         if (items.Count == 0)
         {

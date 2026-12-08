@@ -871,19 +871,27 @@ public partial class MainViewModel : ObservableObject
 
     private void OnSelectedTabPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (sender is EditorTabViewModel tab &&
-            (e.PropertyName == nameof(EditorTabViewModel.Mode) ||
-             e.PropertyName == nameof(EditorTabViewModel.FileSize) ||
-             e.PropertyName == nameof(EditorTabViewModel.Line) ||
-             e.PropertyName == nameof(EditorTabViewModel.Column)))
+        if (sender is not EditorTabViewModel tab)
+            return;
+
+        if (e.PropertyName == nameof(EditorTabViewModel.Mode) ||
+            e.PropertyName == nameof(EditorTabViewModel.FileSize))
         {
-            UpdateStatusForTab(tab);
+            UpdateStatusForTab(tab, refreshLineEnding: true);
+        }
+        else if (e.PropertyName == nameof(EditorTabViewModel.Line) ||
+                 e.PropertyName == nameof(EditorTabViewModel.Column))
+        {
+            UpdateStatusForTab(tab, refreshLineEnding: false);
         }
     }
 
-    private void UpdateStatusForTab(EditorTabViewModel tab)
+    private void UpdateStatusForTab(EditorTabViewModel tab, bool refreshLineEnding = true)
     {
         StatusText = EditorStatusFormatter.FormatTabStatus(tab);
+        if (!refreshLineEnding)
+            return;
+
         if (tab.Mode == FileOpenMode.Text)
         {
             LineEnding = LineEndingHelper.ToDisplayString(LineEndingHelper.Detect(tab.Content));

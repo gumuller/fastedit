@@ -24,7 +24,7 @@ public class FileService : IFileService
             filePath,
             FileMode.Open,
             FileAccess.Read,
-            FileShare.ReadWrite,
+            FileShare.ReadWrite | FileShare.Delete,
             bufferSize: 81920,
             useAsync: true);
 
@@ -67,7 +67,47 @@ public class FileService : IFileService
     public async Task WriteFileWithEncodingAsync(string filePath, string content, Encoding encoding, bool writeBom)
     {
         var encodingToUse = writeBom ? encoding : GetEncodingWithoutBom(encoding);
-        await File.WriteAllTextAsync(filePath, content, encodingToUse);
+        var fullPath = Path.GetFullPath(filePath);
+        var directory = Path.GetDirectoryName(fullPath);
+
+        // Fall back to direct write if there is no directory or if target is a reparse point (preserve symlink target).
+        if (string.IsNullOrEmpty(directory) ||
+            (File.Exists(fullPath) && (File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0))
+        {
+            await File.WriteAllTextAsync(fullPath, content, encodingToUse);
+            return;
+        }
+
+        Directory.CreateDirectory(directory);
+        var tempPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await using (var stream = new FileStream(
+                tempPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 81920,
+                useAsync: true))
+            await using (var writer = new StreamWriter(stream, encodingToUse, bufferSize: 81920, leaveOpen: true))
+            {
+                await writer.WriteAsync(content);
+                await writer.FlushAsync();
+                stream.Flush(flushToDisk: true);
+            }
+
+            if (File.Exists(fullPath))
+                File.Replace(tempPath, fullPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+            else
+                File.Move(tempPath, fullPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { /* best-effort cleanup */ }
+            }
+        }
     }
 
     private static (Encoding encoding, bool hasBom) DetectEncoding(ReadOnlySpan<byte> bytes, bool sampleCoversEntireFile)
@@ -75,7 +115,13 @@ public class FileService : IFileService
         if (bytes.Length == 0)
             return (new UTF8Encoding(false), false);
 
-        // Check BOM
+        // Check 4-byte BOMs before 2-byte prefixes
+        if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00)
+            return (Encoding.UTF32, true);
+
+        if (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+            return (new UTF32Encoding(bigEndian: true, byteOrderMark: true), true);
+
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             return (new UTF8Encoding(true), true);
 
@@ -85,6 +131,10 @@ public class FileService : IFileService
         if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
             return (Encoding.BigEndianUnicode, true); // UTF-16 BE
 
+        // Detect BOM-less UTF-16 LE/BE before UTF-8 (which treats 0x00 as valid ASCII)
+        if (TryDetectBomlessUtf16(bytes, out var utf16Encoding))
+            return (utf16Encoding, false);
+
         // Check if valid UTF-8
         if (IsValidUtf8(bytes, sampleCoversEntireFile))
             return (new UTF8Encoding(false), false);
@@ -92,6 +142,47 @@ public class FileService : IFileService
         // Fallback to system default (Windows-1252 on Windows)
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         return (Encoding.GetEncoding(1252), false);
+    }
+
+    private static bool TryDetectBomlessUtf16(ReadOnlySpan<byte> bytes, out Encoding encoding)
+    {
+        encoding = Encoding.UTF8;
+        if (bytes.Length < 4 || (bytes.Length % 2) != 0)
+            return false;
+
+        int lePattern = 0;
+        int bePattern = 0;
+        int nullBytes = 0;
+        for (int i = 0; i < bytes.Length - 1; i += 2)
+        {
+            byte first = bytes[i];
+            byte second = bytes[i + 1];
+            if (first == 0x00) nullBytes++;
+            if (second == 0x00) nullBytes++;
+
+            if ((first is >= 0x20 and < 0x7F or 0x09 or 0x0A or 0x0D) && second == 0x00)
+                lePattern++;
+            else if (first == 0x00 && (second is >= 0x20 and < 0x7F or 0x09 or 0x0A or 0x0D))
+                bePattern++;
+        }
+
+        if (nullBytes == 0)
+            return false;
+
+        int pairCount = bytes.Length / 2;
+        if (lePattern > pairCount * 0.5 && lePattern > bePattern)
+        {
+            encoding = new UnicodeEncoding(bigEndian: false, byteOrderMark: false);
+            return true;
+        }
+
+        if (bePattern > pairCount * 0.5 && bePattern > lePattern)
+        {
+            encoding = new UnicodeEncoding(bigEndian: true, byteOrderMark: false);
+            return true;
+        }
+
+        return false;
     }
 
     private static bool IsValidUtf8(ReadOnlySpan<byte> bytes, bool sampleCoversEntireFile)
@@ -127,7 +218,10 @@ public class FileService : IFileService
     {
         if (encoding is UTF8Encoding)
             return new UTF8Encoding(false);
-        // For other encodings, return as-is (UTF-16 always has BOM in .NET)
+        if (encoding is UnicodeEncoding)
+            return new UnicodeEncoding(bigEndian: encoding.CodePage == 1201, byteOrderMark: false);
+        if (encoding is UTF32Encoding)
+            return new UTF32Encoding(bigEndian: encoding.CodePage == 12001, byteOrderMark: false);
         return encoding;
     }
 }

@@ -1,8 +1,27 @@
+using ICSharpCode.AvalonEdit.Document;
+
 namespace FastEdit.Helpers;
 
 public static class IndentDetector
 {
     public record IndentInfo(bool UseTabs, int IndentSize);
+
+    public static IndentInfo Detect(TextDocument document, bool defaultUseTabs = false, int defaultIndentSize = 4)
+    {
+        var fallbackSize = defaultIndentSize > 0 ? defaultIndentSize : 4;
+        if (document == null || document.LineCount == 0)
+            return new IndentInfo(defaultUseTabs, fallbackSize);
+
+        var maxLine = Math.Min(document.LineCount, 200);
+        var lines = new List<string>(maxLine);
+        for (var i = 1; i <= maxLine; i++)
+        {
+            var docLine = document.GetLineByNumber(i);
+            lines.Add(document.GetText(docLine.Offset, Math.Min(docLine.Length, 256)));
+        }
+
+        return DetectLines(lines, defaultUseTabs, fallbackSize);
+    }
 
     public static IndentInfo Detect(string text, bool defaultUseTabs = false, int defaultIndentSize = 4)
     {
@@ -10,7 +29,11 @@ public static class IndentDetector
         if (string.IsNullOrEmpty(text))
             return new IndentInfo(defaultUseTabs, fallbackSize);
 
-        var lines = text.Split('\n');
+        return DetectLines(text.Split('\n'), defaultUseTabs, fallbackSize);
+    }
+
+    private static IndentInfo DetectLines(IEnumerable<string> lines, bool defaultUseTabs, int fallbackSize)
+    {
         int tabLines = 0;
         int spaceLines = 0;
         var indentDiffs = new Dictionary<int, int> { [2] = 0, [3] = 0, [4] = 0, [8] = 0 };

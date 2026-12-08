@@ -9,6 +9,7 @@ using FastEdit.Core.HexEngine;
 using FastEdit.Core.LargeFile;
 using FastEdit.Infrastructure;
 using FastEdit.Services.Interfaces;
+using ICSharpCode.AvalonEdit.Document;
 
 namespace FastEdit.ViewModels;
 
@@ -24,6 +25,11 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
     private string? _binaryBackingPath;
     private bool _binaryBackingRequiresAutoSaveHandoff;
     private LargeFileDocument? _largeFileDoc;
+    private TextDocument? _textDocument;
+    private bool _isContentDirtyFromDocument;
+    private bool _isUpdatingDocumentFromContent;
+    private readonly List<TextAnchor> _bookmarkAnchors = new();
+    private readonly HashSet<int> _collapsedFoldOffsets = new();
     private bool _disposed;
     private bool _isSettingContentBaseline;
     private bool _isApplyingBinaryBaseline;
@@ -72,8 +78,90 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _isModified;
 
-    [ObservableProperty]
     private string _content = string.Empty;
+
+    public string Content
+    {
+        get
+        {
+            if (_isContentDirtyFromDocument && _textDocument != null)
+            {
+                _content = _textDocument.Text;
+                _isContentDirtyFromDocument = false;
+            }
+
+            return _content;
+        }
+        set
+        {
+            var normalized = value ?? string.Empty;
+            if (_isContentDirtyFromDocument && _textDocument != null)
+            {
+                _content = _textDocument.Text;
+                _isContentDirtyFromDocument = false;
+            }
+
+            if (string.Equals(_content, normalized, StringComparison.Ordinal) &&
+                (_textDocument == null || string.Equals(_textDocument.Text, normalized, StringComparison.Ordinal)))
+            {
+                return;
+            }
+
+            _content = normalized;
+            if (_textDocument != null && !string.Equals(_textDocument.Text, normalized, StringComparison.Ordinal))
+            {
+                _isUpdatingDocumentFromContent = true;
+                try
+                {
+                    _textDocument.Text = normalized;
+                }
+                finally
+                {
+                    _isUpdatingDocumentFromContent = false;
+                }
+            }
+
+            if (!_isSettingContentBaseline)
+            {
+                UserMutationVersion++;
+                IsModified = true;
+            }
+
+            OnPropertyChanged();
+        }
+    }
+
+    internal bool IsUpdatingDocumentFromContent => _isUpdatingDocumentFromContent;
+    internal IList<TextAnchor> BookmarkAnchors => _bookmarkAnchors;
+    internal HashSet<int> CollapsedFoldOffsets => _collapsedFoldOffsets;
+    internal DateTime? LastKnownDiskWriteTimeUtc { get; set; }
+    internal DateTime? LastNotifiedExternalWriteTimeUtc { get; set; }
+    internal bool IsSaving { get; private set; }
+
+    public TextDocument GetOrCreateTextDocument()
+    {
+        if (_textDocument == null)
+        {
+            _textDocument = new TextDocument(_content);
+            _textDocument.UndoStack.ClearAll();
+            _isContentDirtyFromDocument = false;
+        }
+
+        return _textDocument;
+    }
+
+    internal void NotifyDocumentEdited()
+    {
+        if (_isUpdatingDocumentFromContent)
+            return;
+
+        _isContentDirtyFromDocument = true;
+        if (!_isSettingContentBaseline)
+        {
+            UserMutationVersion++;
+            IsModified = true;
+        }
+    }
 
     [ObservableProperty]
     private long _fileSize;
@@ -174,9 +262,30 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
             _hasBom = result.HasBom;
             Encoding = GetEncodingDisplayName(result.Encoding, result.HasBom);
             SyntaxLanguage = SyntaxLanguageResolver.Resolve(filePath);
+            CaptureDiskWriteTime(filePath);
         }
 
         IsModified = false;
+    }
+
+    internal void CaptureDiskWriteTime(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return;
+
+        try
+        {
+            if (File.Exists(path))
+            {
+                var writeTime = File.GetLastWriteTimeUtc(path);
+                LastKnownDiskWriteTimeUtc = writeTime;
+                LastNotifiedExternalWriteTimeUtc = null;
+            }
+        }
+        catch
+        {
+            // Ignore transient metadata failures
+        }
     }
 
     internal async Task RestoreLargeTextViewAsync(
@@ -245,7 +354,16 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
 
         var changeVersion = UserMutationVersion;
         var content = Content;
-        await _fileService.WriteFileWithEncodingAsync(savePath, content, _fileEncoding, _hasBom);
+        IsSaving = true;
+        try
+        {
+            await _fileService.WriteFileWithEncodingAsync(savePath, content, _fileEncoding, _hasBom);
+            CaptureDiskWriteTime(savePath);
+        }
+        finally
+        {
+            IsSaving = false;
+        }
 
         // Update metadata after successful save
         FilePath = savePath;
@@ -309,7 +427,16 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
         {
             var changeVersion = UserMutationVersion;
             var content = Content;
-            await _fileService.WriteFileWithEncodingAsync(savePath, content, _fileEncoding, _hasBom);
+            IsSaving = true;
+            try
+            {
+                await _fileService.WriteFileWithEncodingAsync(savePath, content, _fileEncoding, _hasBom);
+                CaptureDiskWriteTime(savePath);
+            }
+            finally
+            {
+                IsSaving = false;
+            }
             FileSize = ComputeTextByteSize(content, _fileEncoding, _hasBom);
             IsModified = UserMutationVersion != changeVersion;
         }
@@ -345,6 +472,7 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
         FileSize = bytes.Length;
         Encoding = GetEncodingDisplayName(encoding, hasBom);
         SetContentBaseline(content, isModified: false);
+        CaptureDiskWriteTime(FilePath);
     }
 
     private static long ComputeTextByteSize(string content, Encoding encoding, bool hasBom)
@@ -598,15 +726,6 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
             _byteBuffer.ModificationsChanged += OnByteBufferModificationsChanged;
     }
 
-    partial void OnContentChanged(string value)
-    {
-        if (!_isSettingContentBaseline)
-        {
-            UserMutationVersion++;
-            IsModified = true;
-        }
-    }
-
     public void SetContentBaseline(string content, bool isModified)
     {
         _isSettingContentBaseline = true;
@@ -625,6 +744,7 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
     {
         ArgumentNullException.ThrowIfNull(content);
         SetContentBaseline(content, isModified: false);
+        CaptureDiskWriteTime(FilePath);
     }
 
     public void Dispose()
@@ -647,6 +767,11 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
 
         _largeFileDoc?.Dispose();
         _largeFileDoc = null;
+
+        _textDocument = null;
+        _isContentDirtyFromDocument = false;
+        _bookmarkAnchors.Clear();
+        _collapsedFoldOffsets.Clear();
     }
 
     internal static bool AreSameFilePath(string? firstPath, string? secondPath)

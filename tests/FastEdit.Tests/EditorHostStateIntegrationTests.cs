@@ -63,6 +63,48 @@ public class EditorHostStateIntegrationTests
     }
 
     [Fact]
+    public async Task TabSwitchPreservesPerTabUndoStackAndTrackedBookmarks()
+    {
+        await RunOnStaThreadAsync(async () =>
+        {
+            EnsureApplicationResources();
+            var host = new EditorHost { Width = 500, Height = 300 };
+            var first = CreateTab("line1\nline2\nline3", cursorOffset: 0, scrollOffset: 0);
+            var second = CreateTab("other tab", cursorOffset: 0, scrollOffset: 0);
+
+            host.DataContext = first;
+            host.Measure(new Size(500, 300));
+            host.Arrange(new Rect(0, 0, 500, 300));
+            host.UpdateLayout();
+            var editor = Assert.IsType<TextEditor>(host.FindName("TextEditor"));
+
+            // Edit tab 1 and add a tracked bookmark anchor on line 3
+            var line3 = editor.Document.GetLineByNumber(3);
+            var anchor = editor.Document.CreateAnchor(line3.Offset);
+            first.BookmarkAnchors.Add(anchor);
+            editor.Document.Insert(0, "inserted\n");
+            Assert.Equal(4, anchor.Line);
+            Assert.True(editor.CanUndo);
+
+            // Switch to tab 2 and back to tab 1
+            host.DataContext = second;
+            host.UpdateLayout();
+            await Dispatcher.Yield(DispatcherPriority.Loaded);
+            Assert.False(editor.CanUndo);
+
+            host.DataContext = first;
+            host.UpdateLayout();
+            await Dispatcher.Yield(DispatcherPriority.Loaded);
+
+            Assert.True(editor.CanUndo);
+            Assert.Equal(4, Assert.Single(first.BookmarkAnchors).Line);
+            editor.Undo();
+            Assert.Equal("line1\nline2\nline3", first.Content);
+            Assert.Equal(3, Assert.Single(first.BookmarkAnchors).Line);
+        });
+    }
+
+    [Fact]
     public async Task ModeSpecificViewportStateRoundTripsAcrossSwitches()
     {
         await RunOnStaThreadAsync(async () =>

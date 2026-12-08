@@ -249,6 +249,49 @@ public class LargeFileDocumentTests : IDisposable
     }
 
     [Fact]
+    public async Task BuildIndex_And_GetLine_HandleClassicMacCrOnlyNewlines()
+    {
+        var path = CreateTextFile("first\rsecond\rthird", new UTF8Encoding(false), includeBom: false);
+        using var doc = new LargeFileDocument(path);
+        await doc.BuildIndexAsync(null, CancellationToken.None);
+
+        Assert.Equal(3, doc.TotalLines);
+        Assert.Equal("first", doc.GetLine(1));
+        Assert.Equal("second", doc.GetLine(2));
+        Assert.Equal("third", doc.GetLine(3));
+    }
+
+    [Fact]
+    public async Task Search_Utf16CaseInsensitive_DoesNotCorruptHighBytes()
+    {
+        // U+4E2D ('中') has high byte 0x4E ('N'); case-folding high bytes would erroneously match U+6E2D ('渭')!
+        var path = CreateTextFile("中\n渭\nHello\nHELLO", Encoding.Unicode, includeBom: true);
+        using var doc = new LargeFileDocument(path);
+        await doc.BuildIndexAsync(null, CancellationToken.None);
+
+        var cjkMatches = await doc.SearchAsync("渭", caseSensitive: false, maxResults: 100, null, CancellationToken.None);
+        var asciiMatches = await doc.SearchAsync("hello", caseSensitive: false, maxResults: 100, null, CancellationToken.None);
+
+        Assert.Single(cjkMatches);
+        Assert.Equal(2, cjkMatches[0].LineNumber);
+        Assert.Equal(2, asciiMatches.Count);
+    }
+
+    [Fact]
+    public async Task SearchRegexAsync_FindsPatternMatchesAcrossLines()
+    {
+        var path = CreateTextFile("INFO ok\nERROR code=404\nWARN retry\nerror code=500", new UTF8Encoding(false), includeBom: false);
+        using var doc = new LargeFileDocument(path);
+        await doc.BuildIndexAsync(null, CancellationToken.None);
+
+        var results = await doc.SearchRegexAsync(@"error\s+code=\d+", caseSensitive: false, maxResults: 100, null, CancellationToken.None);
+
+        Assert.Equal(2, results.Count);
+        Assert.Equal(2, results[0].LineNumber);
+        Assert.Equal(4, results[1].LineNumber);
+    }
+
+    [Fact]
     public async Task Search_Honors_MaxResults()
     {
         var sb = new StringBuilder();

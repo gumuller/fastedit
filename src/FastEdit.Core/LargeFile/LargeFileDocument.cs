@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using FastEdit.Core.Search;
@@ -20,6 +21,7 @@ public sealed class LargeFileDocument : IDisposable
     private const long ByteCheckpointInterval = 2L * 1024 * 1024;
     private const int MaxDisplayLineChars = 10_000;
     private const long PreambleScanBytes = 4096;
+    private const int LineScanChunkBytes = 64 * 1024;
 
     private readonly FileStream _fileStream;
     private readonly MemoryMappedFile _mmf;
@@ -38,10 +40,12 @@ public sealed class LargeFileDocument : IDisposable
     public LargeFileDocument(string filePath)
     {
         FilePath = filePath;
-        var info = new FileInfo(filePath);
-        FileSize = info.Length;
-
-        _fileStream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        _fileStream = new FileStream(
+            filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        FileSize = _fileStream.Length;
 
         if (FileSize == 0)
         {
@@ -168,7 +172,7 @@ public sealed class LargeFileDocument : IDisposable
 
             for (int i = 0; i < toRead; i += layout.Stride)
             {
-                if (layout.IsNewline(buf, i, toRead))
+                if (layout.IsLineBreak(buf, i, toRead, pos + i, _accessor, FileSize))
                 {
                     lineCount++;
                     linesSinceCheckpoint++;
@@ -219,12 +223,31 @@ public sealed class LargeFileDocument : IDisposable
     {
         var pos = checkpoint.ByteOffset;
         var currentLine = checkpoint.LineNumber;
+        if (currentLine >= lineNumber)
+            return pos;
 
+        var buf = new byte[LineScanChunkBytes];
         while (currentLine < lineNumber && pos < FileSize)
         {
-            var isNewline = layout.IsNewline(_accessor, pos, FileSize);
-            pos += layout.Stride;
-            if (isNewline) currentLine++;
+            var toRead = (int)Math.Min(buf.Length, FileSize - pos);
+            // Keep chunk aligned to encoding stride when reading UTF-16
+            if (layout.Stride == 2 && toRead > 1 && (toRead & 1) == 1)
+                toRead--;
+
+            _accessor.ReadArray(pos, buf, 0, toRead);
+            for (var i = 0; i < toRead; i += layout.Stride)
+            {
+                if (layout.IsLineBreak(buf, i, toRead, pos + i, _accessor, FileSize))
+                {
+                    currentLine++;
+                    if (currentLine == lineNumber)
+                        return pos + i + layout.Stride;
+                }
+            }
+
+            pos += toRead;
+            if (toRead == 0)
+                break;
         }
 
         return pos;
@@ -237,18 +260,26 @@ public sealed class LargeFileDocument : IDisposable
         var lineEnd = lineEndScanLimit;
         truncated = false;
 
+        var buf = new byte[(int)Math.Min(LineScanChunkBytes, Math.Max(1, lineEndScanLimit - lineStart))];
         while (pos < lineEndScanLimit)
         {
-            if (layout.IsNewline(_accessor, pos, FileSize))
+            var toRead = (int)Math.Min(buf.Length, lineEndScanLimit - pos);
+            if (layout.Stride == 2 && toRead > 1 && (toRead & 1) == 1)
+                toRead--;
+
+            _accessor.ReadArray(pos, buf, 0, toRead);
+            for (var i = 0; i < toRead; i += layout.Stride)
             {
-                lineEnd = pos;
-                break;
+                if (layout.IsLineBreak(buf, i, toRead, pos + i, _accessor, FileSize))
+                    return pos + i;
             }
 
-            pos += layout.Stride;
+            pos += toRead;
+            if (toRead == 0)
+                break;
         }
 
-        if (pos < lineEndScanLimit || lineEndScanLimit >= FileSize)
+        if (lineEndScanLimit >= FileSize)
             return lineEnd;
 
         truncated = true;
@@ -355,7 +386,7 @@ public sealed class LargeFileDocument : IDisposable
             int lineStart = 0;
             for (int i = 0; i < toRead; i += layout.Stride)
             {
-                if (layout.IsNewline(buf, i, toRead))
+                if (layout.IsLineBreak(buf, i, toRead, pos + i, _accessor, FileSize))
                 {
                     int byteLen = i - lineStart;
                     var line = DecodeBufferedLine(buf, lineStart, byteLen, carry, layout);
@@ -466,11 +497,118 @@ public sealed class LargeFileDocument : IDisposable
             .ConfigureAwait(false);
     }
 
+    public async Task<List<SearchMatch>> SearchRegexAsync(
+        string pattern,
+        bool caseSensitive,
+        int maxResults,
+        IProgress<double>? onProgress,
+        CancellationToken ct)
+    {
+        return await Task.Run(() => SearchRegexSync(pattern, caseSensitive, maxResults, onProgress, ct), ct)
+            .ConfigureAwait(false);
+    }
+
+    private List<SearchMatch> SearchRegexSync(
+        string pattern,
+        bool caseSensitive,
+        int maxResults,
+        IProgress<double>? onProgress,
+        CancellationToken ct)
+    {
+        var results = new List<SearchMatch>();
+        if (string.IsNullOrEmpty(pattern) || !HasBuiltIndex || FileSize == 0 || _accessor == null)
+            return results;
+
+        var options = RegexOptions.Compiled | (caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase);
+        var regex = new Regex(pattern, options, TimeSpan.FromSeconds(2));
+        var layout = EncodingLayout.From(Encoding);
+
+        const int BufSize = 4 * 1024 * 1024;
+        var buf = new byte[BufSize];
+
+        long pos = BomLength;
+        long currentLine = 1;
+        long lastProgressReport = 0;
+        var carry = new List<byte>(4096);
+
+        while (pos < FileSize)
+        {
+            ct.ThrowIfCancellationRequested();
+            int toRead = (int)Math.Min(BufSize, FileSize - pos);
+            _accessor.ReadArray(pos, buf, 0, toRead);
+
+            int lineStart = 0;
+            for (int i = 0; i < toRead; i += layout.Stride)
+            {
+                if (layout.IsLineBreak(buf, i, toRead, pos + i, _accessor, FileSize))
+                {
+                    var line = DecodeBufferedLine(buf, lineStart, i - lineStart, carry, layout);
+                    if (CollectRegexMatches(regex, line, currentLine, results, maxResults))
+                        return results;
+
+                    currentLine++;
+                    lineStart = i + layout.Stride;
+                }
+            }
+
+            if (lineStart < toRead)
+            {
+                int tailLen = toRead - lineStart;
+                if (carry.Count + tailLen <= 4 * 1024 * 1024)
+                    carry.AddRange(new ArraySegment<byte>(buf, lineStart, tailLen));
+            }
+
+            pos += toRead;
+            if (pos - lastProgressReport >= 16 * 1024 * 1024)
+            {
+                onProgress?.Report((double)pos / FileSize);
+                lastProgressReport = pos;
+            }
+        }
+
+        if (carry.Count > 0)
+        {
+            var line = DecodeLine(carry.ToArray(), 0, carry.Count, layout);
+            CollectRegexMatches(regex, line, currentLine, results, maxResults);
+        }
+
+        onProgress?.Report(1.0);
+        return results;
+    }
+
+    private static bool CollectRegexMatches(
+        Regex regex,
+        string line,
+        long lineNumber,
+        List<SearchMatch> results,
+        int maxResults)
+    {
+        try
+        {
+            foreach (Match match in regex.Matches(line))
+            {
+                if (!match.Success)
+                    continue;
+
+                results.Add(new SearchMatch(lineNumber, match.Index));
+                if (results.Count >= maxResults)
+                    return true;
+            }
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // Skip pathologically slow line
+        }
+
+        return false;
+    }
+
     private List<SearchMatch> SearchSync(string needle, bool caseSensitive, int maxResults,
         IProgress<double>? onProgress, CancellationToken ct)
     {
         var results = new List<SearchMatch>();
-        if (string.IsNullOrEmpty(needle) || !HasBuiltIndex) return results;
+        if (string.IsNullOrEmpty(needle) || !HasBuiltIndex || FileSize == 0 || _accessor == null)
+            return results;
 
         var query = SearchNeedle.Create(needle, caseSensitive, Encoding);
         var layout = EncodingLayout.From(Encoding);
@@ -491,17 +629,31 @@ public sealed class LargeFileDocument : IDisposable
             _accessor.ReadArray(pos, buf, 0, toRead);
 
             int scanLimit = (pos + toRead >= FileSize) ? toRead : toRead - overlap;
+            if (layout.Stride == 2 && (scanLimit & 1) == 1)
+                scanLimit--;
 
-            for (int i = 0; i < scanLimit; i += layout.Stride)
+            if (query.CaseSensitive && query.Bytes.Length > 0)
             {
-                if (layout.IsNewline(buf, i, toRead))
+                if (ScanChunkCaseSensitive(
+                        buf, toRead, scanLimit, pos, query.Bytes, layout,
+                        ref currentLine, ref lineStart, results, maxResults))
                 {
-                    currentLine++;
-                    lineStart = pos + i + layout.Stride;
-                }
-
-                if (TryAddSearchMatch(results, currentLine, lineStart, pos, buf, i, toRead, query, layout, maxResults))
                     return results;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < scanLimit; i += layout.Stride)
+                {
+                    if (TryAddSearchMatch(results, currentLine, lineStart, pos, buf, i, toRead, query, layout, maxResults))
+                        return results;
+
+                    if (layout.IsLineBreak(buf, i, toRead, pos + i, _accessor, FileSize))
+                    {
+                        currentLine++;
+                        lineStart = pos + i + layout.Stride;
+                    }
+                }
             }
 
             pos += scanLimit;
@@ -517,6 +669,102 @@ public sealed class LargeFileDocument : IDisposable
         return results;
     }
 
+    private bool ScanChunkCaseSensitive(
+        byte[] buf,
+        int toRead,
+        int scanLimit,
+        long bufferStart,
+        byte[] needleBytes,
+        EncodingLayout layout,
+        ref long currentLine,
+        ref long lineStart,
+        List<SearchMatch> results,
+        int maxResults)
+    {
+        var haystack = buf.AsSpan(0, toRead);
+        var needleSpan = needleBytes.AsSpan();
+        var cursor = 0;
+        var lineScanPos = 0;
+
+        while (cursor < scanLimit)
+        {
+            var relIndex = haystack.Slice(cursor).IndexOf(needleSpan);
+            if (relIndex < 0)
+                break;
+
+            var matchOffset = cursor + relIndex;
+            if (matchOffset >= scanLimit)
+                break;
+
+            if (layout.Stride == 2 && (matchOffset & 1) != 0)
+            {
+                cursor = matchOffset + 1;
+                continue;
+            }
+
+            // Advance line counter up to matchOffset
+            AdvanceLineCounter(buf, toRead, bufferStart, ref lineScanPos, matchOffset, layout, ref currentLine, ref lineStart);
+
+            var absOffset = bufferStart + matchOffset;
+            var column = (int)((absOffset - lineStart) / layout.Stride);
+            results.Add(new SearchMatch(currentLine, column));
+            if (results.Count >= maxResults)
+                return true;
+
+            cursor = matchOffset + layout.Stride;
+        }
+
+        // Advance line counter across remaining scanned bytes in chunk
+        AdvanceLineCounter(buf, toRead, bufferStart, ref lineScanPos, scanLimit, layout, ref currentLine, ref lineStart);
+        return false;
+    }
+
+    private void AdvanceLineCounter(
+        byte[] buf,
+        int toRead,
+        long bufferStart,
+        ref int lineScanPos,
+        int targetOffset,
+        EncodingLayout layout,
+        ref long currentLine,
+        ref long lineStart)
+    {
+        if (layout.Stride == 1)
+        {
+            var span = buf.AsSpan();
+            while (lineScanPos < targetOffset)
+            {
+                var rel = span.Slice(lineScanPos, targetOffset - lineScanPos).IndexOfAny((byte)0x0A, (byte)0x0D);
+                if (rel < 0)
+                {
+                    lineScanPos = targetOffset;
+                    break;
+                }
+
+                var breakPos = lineScanPos + rel;
+                if (layout.IsLineBreak(buf, breakPos, toRead, bufferStart + breakPos, _accessor, FileSize))
+                {
+                    currentLine++;
+                    lineStart = bufferStart + breakPos + 1;
+                }
+
+                lineScanPos = breakPos + 1;
+            }
+            return;
+        }
+
+        while (lineScanPos < targetOffset)
+        {
+            if (layout.IsLineBreak(buf, lineScanPos, toRead, bufferStart + lineScanPos, _accessor, FileSize))
+            {
+                currentLine++;
+                lineStart = bufferStart + lineScanPos + layout.Stride;
+            }
+
+            lineScanPos += layout.Stride;
+        }
+    }
+
     private static bool TryAddSearchMatch(
         List<SearchMatch> results,
         long currentLine,
@@ -530,7 +778,7 @@ public sealed class LargeFileDocument : IDisposable
         int maxResults)
     {
         if (offset + query.Bytes.Length > bytesRead ||
-            !MatchAt(buffer, offset, query.Bytes, query.LowerBytes, query.CaseSensitive))
+            !MatchAt(buffer, offset, query.Bytes, query.LowerBytes, query.CaseSensitive, layout))
             return false;
 
         var absOffset = bufferStart + offset;
@@ -539,11 +787,11 @@ public sealed class LargeFileDocument : IDisposable
         return results.Count >= maxResults;
     }
 
-    private static bool MatchAt(byte[] haystack, int offset, byte[] needle, byte[]? needleLower, bool caseSensitive)
+    private static bool MatchAt(byte[] haystack, int offset, byte[] needle, byte[]? needleLower, bool caseSensitive, EncodingLayout layout)
     {
         return caseSensitive
             ? MatchExact(haystack, offset, needle)
-            : MatchAsciiOrdinalIgnoreCase(haystack, offset, needleLower!);
+            : MatchOrdinalIgnoreCase(haystack, offset, needleLower!, layout);
     }
 
     private static bool MatchExact(byte[] haystack, int offset, byte[] needle)
@@ -553,8 +801,36 @@ public sealed class LargeFileDocument : IDisposable
         return true;
     }
 
-    private static bool MatchAsciiOrdinalIgnoreCase(byte[] haystack, int offset, byte[] needleLower)
+    private static bool MatchOrdinalIgnoreCase(byte[] haystack, int offset, byte[] needleLower, EncodingLayout layout)
     {
+        if (layout.IsUtf16Le)
+        {
+            for (int i = 0; i < needleLower.Length; i += 2)
+            {
+                var lo = haystack[offset + i];
+                var hi = haystack[offset + i + 1];
+                if (hi == 0x00 && lo >= 0x41 && lo <= 0x5A)
+                    lo = (byte)(lo + 32);
+                if (lo != needleLower[i] || hi != needleLower[i + 1])
+                    return false;
+            }
+            return true;
+        }
+
+        if (layout.IsUtf16Be)
+        {
+            for (int i = 0; i < needleLower.Length; i += 2)
+            {
+                var hi = haystack[offset + i];
+                var lo = haystack[offset + i + 1];
+                if (hi == 0x00 && lo >= 0x41 && lo <= 0x5A)
+                    lo = (byte)(lo + 32);
+                if (hi != needleLower[i] || lo != needleLower[i + 1])
+                    return false;
+            }
+            return true;
+        }
+
         for (int i = 0; i < needleLower.Length; i++)
         {
             var h = haystack[offset + i];
@@ -574,6 +850,32 @@ public sealed class LargeFileDocument : IDisposable
             return new EncodingLayout(isUtf16Le, isUtf16Be, isUtf16Le || isUtf16Be ? 2 : 1);
         }
 
+        public bool IsLineBreak(
+            byte[] buffer,
+            int index,
+            int length,
+            long absoluteOffset,
+            MemoryMappedViewAccessor accessor,
+            long fileSize)
+        {
+            if (IsNewline(buffer, index, length))
+                return true;
+
+            if (!IsCarriageReturn(buffer, index, length))
+                return false;
+
+            // Classic Mac CR-only line break when '\r' is not followed by '\n'.
+            var nextIndex = index + Stride;
+            if (nextIndex + Stride <= length)
+                return !IsNewline(buffer, nextIndex, length);
+
+            var nextAbs = absoluteOffset + Stride;
+            if (nextAbs >= fileSize)
+                return true;
+
+            return !IsNewline(accessor, nextAbs, fileSize);
+        }
+
         public bool IsNewline(byte[] buffer, int index, int length)
         {
             if (IsUtf16Le)
@@ -583,6 +885,17 @@ public sealed class LargeFileDocument : IDisposable
                 return index + 1 < length && buffer[index] == 0x00 && buffer[index + 1] == 0x0A;
 
             return buffer[index] == 0x0A;
+        }
+
+        public bool IsCarriageReturn(byte[] buffer, int index, int length)
+        {
+            if (IsUtf16Le)
+                return index + 1 < length && buffer[index] == 0x0D && buffer[index + 1] == 0x00;
+
+            if (IsUtf16Be)
+                return index + 1 < length && buffer[index] == 0x00 && buffer[index + 1] == 0x0D;
+
+            return buffer[index] == 0x0D;
         }
 
         public bool IsNewline(MemoryMappedViewAccessor accessor, long offset, long fileSize)

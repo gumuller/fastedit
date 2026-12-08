@@ -31,11 +31,13 @@ public class FileWatcherService : IFileWatcherService
 
         _watcher = new FileSystemWatcher(dir, fileName)
         {
-            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size,
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
             EnableRaisingEvents = true
         };
 
         _watcher.Changed += OnFileChanged;
+        _watcher.Created += OnFileChanged;
+        _watcher.Renamed += OnFileRenamed;
     }
 
     public void StopWatching()
@@ -43,6 +45,8 @@ public class FileWatcherService : IFileWatcherService
         if (_watcher != null)
         {
             _watcher.Changed -= OnFileChanged;
+            _watcher.Created -= OnFileChanged;
+            _watcher.Renamed -= OnFileRenamed;
             _watcher.EnableRaisingEvents = false;
             _watcher.Dispose();
             _watcher = null;
@@ -53,6 +57,15 @@ public class FileWatcherService : IFileWatcherService
     private void OnFileChanged(object sender, FileSystemEventArgs e)
     {
         FileChanged?.Invoke(this, e.FullPath);
+    }
+
+    private void OnFileRenamed(object sender, RenamedEventArgs e)
+    {
+        if (!string.IsNullOrEmpty(_watchedPath) &&
+            string.Equals(e.FullPath, _watchedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            FileChanged?.Invoke(this, e.FullPath);
+        }
     }
 
     public void Dispose()
