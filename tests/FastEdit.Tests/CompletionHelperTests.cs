@@ -102,4 +102,12 @@ public class CompletionHelperTests
         var completions = CompletionHelper.GetCompletions("PowerShell", doc, 2);
         Assert.Contains(completions, c => c.Text == "foreach");
     }
+
+    [Fact]
+    public void FindWordStart_ReturnsBeginningOfIdentifierPrefix()
+    {
+        var doc = new ICSharpCode.AvalonEdit.Document.TextDocument("public vo");
+
+        Assert.Equal(7, CompletionHelper.FindWordStart(doc, 9));
+    }
 }

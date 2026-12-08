@@ -301,6 +301,56 @@ public class SettingsServiceTests
     }
 
     [Fact]
+    public void EditorSettingsChanged_RaisedWhenTabSizeUseTabsOrCursorStyleChange()
+    {
+        var fileSystem = new Mock<IFileSystemService>();
+        var appDataPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var sut = new SettingsService(fileSystem.Object, appDataPath);
+        var eventCount = 0;
+        sut.EditorSettingsChanged += (_, _) => eventCount++;
+
+        sut.TabSize = 2;
+        sut.UseTabs = true;
+        sut.CursorStyle = "Block";
+
+        Assert.Equal(3, eventCount);
+        Assert.Equal(2, sut.TabSize);
+        Assert.True(sut.UseTabs);
+        Assert.Equal("Block", sut.CursorStyle);
+    }
+
+    [Fact]
+    public void ViewToggles_PersistAcrossSettingsReload()
+    {
+        var appDataPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(appDataPath);
+        try
+        {
+            var fileSystem = new FileSystemService();
+            var writer = new SettingsService(fileSystem, appDataPath)
+            {
+                FoldingEnabled = false,
+                MinimapVisible = true,
+                AutoReloadEnabled = true,
+                IndentGuidesEnabled = false,
+                BreadcrumbVisible = false
+            };
+
+            var reader = new SettingsService(fileSystem, appDataPath);
+
+            Assert.False(reader.FoldingEnabled);
+            Assert.True(reader.MinimapVisible);
+            Assert.True(reader.AutoReloadEnabled);
+            Assert.False(reader.IndentGuidesEnabled);
+            Assert.False(reader.BreadcrumbVisible);
+        }
+        finally
+        {
+            Directory.Delete(appDataPath, recursive: true);
+        }
+    }
+
+    [Fact]
     public void LegacyStorePublicationFailureRetainsPreviousDurableSession()
     {
         var appDataPath = Path.Combine(

@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.IO;
 using System.Text.Json;
 using FastEdit.Models;
@@ -22,25 +23,32 @@ public class LineFilterService : ILineFilterService
         }
     }
 
-    public bool HasActiveFilters => Filters.Any(f => f.IsEnabled);
+    public bool HasActiveFilters => Filters.Any(f => f.IsEnabled && !string.IsNullOrEmpty(f.Pattern));
 
     public event Action? FiltersChanged;
 
+    private void OnFilterPropertyChanged(object? sender, PropertyChangedEventArgs e) =>
+        FiltersChanged?.Invoke();
+
     public void AddFilter(LineFilter filter)
     {
-        filter.PropertyChanged += (_, _) => FiltersChanged?.Invoke();
+        filter.PropertyChanged -= OnFilterPropertyChanged;
+        filter.PropertyChanged += OnFilterPropertyChanged;
         Filters.Add(filter);
         FiltersChanged?.Invoke();
     }
 
     public void RemoveFilter(LineFilter filter)
     {
+        filter.PropertyChanged -= OnFilterPropertyChanged;
         Filters.Remove(filter);
         FiltersChanged?.Invoke();
     }
 
     public void ClearFilters()
     {
+        foreach (var filter in Filters)
+            filter.PropertyChanged -= OnFilterPropertyChanged;
         Filters.Clear();
         FiltersChanged?.Invoke();
     }
@@ -57,13 +65,21 @@ public class LineFilterService : ILineFilterService
 
     public LineFilterResult EvaluateLine(string lineText)
     {
+        bool hasActiveInclude = false;
+        bool hasActiveExclude = false;
         bool matchesInclude = false;
         bool matchesExclude = false;
         LineFilter? firstMatch = null;
 
         foreach (var filter in Filters)
         {
-            if (!filter.IsEnabled) continue;
+            if (!filter.IsEnabled || string.IsNullOrEmpty(filter.Pattern)) continue;
+
+            if (filter.IsExcluding)
+                hasActiveExclude = true;
+            else
+                hasActiveInclude = true;
+
             if (!filter.Matches(lineText)) continue;
 
             if (filter.IsExcluding)
@@ -75,6 +91,14 @@ public class LineFilterService : ILineFilterService
                 matchesInclude = true;
                 firstMatch ??= filter;
             }
+        }
+
+        // Exclude-only mode: keep non-excluded lines visible, matching LargeFileFilterPolicy.
+        if (!hasActiveInclude && hasActiveExclude)
+        {
+            return matchesExclude
+                ? new LineFilterResult(false, true, null)
+                : new LineFilterResult(true, false, null);
         }
 
         if (!matchesInclude && !matchesExclude)
@@ -105,7 +129,7 @@ public class LineFilterService : ILineFilterService
         var data = JsonSerializer.Deserialize<List<FilterData>>(json);
         if (data == null) return;
 
-        Filters.Clear();
+        ClearFilters();
         foreach (var d in data)
         {
             AddFilter(new LineFilter

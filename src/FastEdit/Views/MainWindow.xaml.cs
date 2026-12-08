@@ -24,8 +24,15 @@ public partial class MainWindow : FluentWindow
     private readonly IAutoSaveService _autoSaveService;
     private readonly IDialogService _dialogService;
     private readonly IFileSystemService _fileSystemService;
+    private readonly IUpdateService _updateService;
     private readonly MainWindowLifecycleCoordinator _lifecycleCoordinator;
     private CommandRegistry? _commandRegistry;
+    private EditorHost? _activeEditorHost;
+
+    internal EditorHost? ActiveEditorHost =>
+        _activeEditorHost is { IsLoaded: true, Visibility: Visibility.Visible }
+            ? _activeEditorHost
+            : null;
 
     // Explorer panel state
     private const double DefaultExplorerWidth = 250;
@@ -59,7 +66,8 @@ public partial class MainWindow : FluentWindow
         IThemeService themeService,
         ITextToolsService textToolsService,
         IMacroService macroService,
-        ICommandRunnerFactory commandRunnerFactory)
+        ICommandRunnerFactory commandRunnerFactory,
+        IUpdateService updateService)
     {
         _viewModel = MainViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
         _findInFilesVm = findInFilesVm ?? throw new ArgumentNullException(nameof(findInFilesVm));
@@ -69,6 +77,7 @@ public partial class MainWindow : FluentWindow
         _autoSaveService = autoSaveService ?? throw new ArgumentNullException(nameof(autoSaveService));
         _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
         _fileSystemService = fileSystemService ?? throw new ArgumentNullException(nameof(fileSystemService));
+        _updateService = updateService ?? throw new ArgumentNullException(nameof(updateService));
         LineFilterService = lineFilterService ?? throw new ArgumentNullException(nameof(lineFilterService));
         ThemeService = themeService ?? throw new ArgumentNullException(nameof(themeService));
         TextToolsService = textToolsService ?? throw new ArgumentNullException(nameof(textToolsService));
@@ -122,12 +131,16 @@ public partial class MainWindow : FluentWindow
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
         PreviewKeyDown += MainWindow_PreviewKeyDown;
+        AddHandler(Keyboard.PreviewGotKeyboardFocusEvent,
+            new KeyboardFocusChangedEventHandler(MainWindow_PreviewGotKeyboardFocus), true);
 
         // Subscribe to events
         _viewModel.GoToLineRequested += OnGoToLineRequested;
         _viewModel.FindInFilesRequested += OnFindInFilesRequested;
         _viewModel.CompareFilesRequested += OnCompareFilesRequested;
         _viewModel.CommandPaletteRequested += OnCommandPaletteRequested;
+        _viewModel.OpenSettingsRequested += OnOpenSettingsRequested;
+        _viewModel.CheckForUpdatesRequested += OnCheckForUpdatesRequested;
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         _viewModel.EditorStateCaptureRequested += CaptureEditorState;
         _viewModel.FindRequested += OnFindRequested;
@@ -219,6 +232,87 @@ public partial class MainWindow : FluentWindow
 
         // Apply custom key bindings
         ApplyKeyBindings();
+
+        // Non-blocking startup update check (skipped in automated UI tests)
+        if (_settingsService.CheckForUpdatesOnStartup &&
+            !string.Equals(Environment.GetEnvironmentVariable("FASTEDIT_UI_TESTS"), "1", StringComparison.Ordinal))
+        {
+            _ = CheckForUpdatesOnStartupAsync();
+        }
+    }
+
+    private async Task CheckForUpdatesOnStartupAsync()
+    {
+        try
+        {
+            var update = await _updateService.CheckForUpdatesAsync();
+            if (update != null && _viewModel != null)
+            {
+                _ = Dispatcher.BeginInvoke(() =>
+                    _viewModel.StatusText = $"Update available: FastEdit {update.Version} (Help → Check for Updates)");
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("Startup update check failed: {0}", ex.Message);
+        }
+    }
+
+    private async void OnCheckForUpdatesRequested()
+    {
+        if (_viewModel == null) return;
+        _viewModel.StatusText = "Checking for updates...";
+        try
+        {
+            var update = await _updateService.CheckForUpdatesAsync();
+            if (update == null)
+            {
+                _viewModel.StatusText = "FastEdit is up to date.";
+                _dialogService.ShowMessage(
+                    "You are running the latest version of FastEdit.",
+                    "Check for Updates",
+                    DialogButtons.Ok,
+                    DialogIcon.Information);
+                return;
+            }
+
+            _viewModel.StatusText = $"Update available: FastEdit {update.Version}";
+            var answer = _dialogService.ShowMessage(
+                $"FastEdit {update.Version} is available.\n\nOpen the release page in your browser?",
+                "Update Available",
+                DialogButtons.YesNo,
+                DialogIcon.Information);
+            if (answer == Services.Interfaces.DialogResult.Yes)
+            {
+                var targetUrl = !string.IsNullOrEmpty(update.HtmlUrl) ? update.HtmlUrl : update.DownloadUrl;
+                if (!string.IsNullOrEmpty(targetUrl))
+                {
+                    Process.Start(new ProcessStartInfo(targetUrl) { UseShellExecute = true });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("Manual update check failed: {0}", ex.Message);
+            _viewModel.StatusText = "Could not check for updates.";
+        }
+    }
+
+    private void MainWindow_PreviewGotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (e.NewFocus is not DependencyObject focused)
+            return;
+
+        var current = focused;
+        while (current != null)
+        {
+            if (current is EditorHost host)
+            {
+                _activeEditorHost = host;
+                return;
+            }
+            current = VisualTreeHelper.GetParent(current);
+        }
     }
 
     private bool RequestCrashRecovery()
@@ -571,6 +665,7 @@ public partial class MainWindow : FluentWindow
             SideBySideSplitterCol.Width = new GridLength(0);
             SecondaryEditorCol.Width = new GridLength(0);
             SideBySideSplitter.Visibility = Visibility.Collapsed;
+            _activeEditorHost = null;
         }
     }
 
@@ -675,7 +770,7 @@ public partial class MainWindow : FluentWindow
     // --- Helper: Find active EditorHost in visual tree ---
     private EditorHost? FindActiveEditorHost()
     {
-        return FindVisualChild<EditorHost>(this);
+        return ActiveEditorHost ?? FindVisualChild<EditorHost>(this);
     }
 
     private LargeFileViewer? FindActiveLargeFileViewer()

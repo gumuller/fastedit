@@ -250,6 +250,7 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
         // Update metadata after successful save
         FilePath = savePath;
         FileName = Path.GetFileName(savePath);
+        FileSize = ComputeTextByteSize(content, _fileEncoding, _hasBom);
         SyntaxLanguage = Mode == FileOpenMode.Text ? SyntaxLanguageResolver.Resolve(savePath) : string.Empty;
         IsModified = UserMutationVersion != changeVersion;
         return !IsModified;
@@ -281,6 +282,7 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
                     ReplaceBinaryBuffer(savePath);
                     _binaryBackingRequiresAutoSaveHandoff = false;
                 }
+                FileSize = _byteBuffer.Length;
             }
             else
             {
@@ -298,6 +300,7 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
 
                 _largeFileDoc?.Dispose();
                 _largeFileDoc = new LargeFileDocument(savePath);
+                FileSize = _largeFileDoc.FileSize;
                 Encoding = _largeFileDoc.EncodingDisplayName;
                 await _largeFileDoc.BuildIndexAsync(null, CancellationToken.None);
             }
@@ -307,6 +310,7 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
             var changeVersion = UserMutationVersion;
             var content = Content;
             await _fileService.WriteFileWithEncodingAsync(savePath, content, _fileEncoding, _hasBom);
+            FileSize = ComputeTextByteSize(content, _fileEncoding, _hasBom);
             IsModified = UserMutationVersion != changeVersion;
         }
 
@@ -318,14 +322,55 @@ public partial class EditorTabViewModel : ObservableObject, IDisposable
         return !IsModified;
     }
 
+    public async Task<bool> SaveDocumentAsync() => await SaveAsync();
+
+    public async Task<bool> SaveDocumentAsAsync() => await SaveAsAsync();
+
+    public async Task ReloadWithEncodingAsync(Encoding encoding)
+    {
+        ArgumentNullException.ThrowIfNull(encoding);
+        if (string.IsNullOrEmpty(FilePath))
+            return;
+
+        var bytes = await _fileSystemService.ReadAllBytesAsync(FilePath);
+        var preamble = encoding.GetPreamble();
+        var hasBom = preamble.Length > 0 &&
+                     bytes.Length >= preamble.Length &&
+                     bytes.AsSpan(0, preamble.Length).SequenceEqual(preamble);
+        var offset = hasBom ? preamble.Length : 0;
+        var content = encoding.GetString(bytes, offset, bytes.Length - offset);
+
+        _fileEncoding = encoding;
+        _hasBom = hasBom;
+        FileSize = bytes.Length;
+        Encoding = GetEncodingDisplayName(encoding, hasBom);
+        SetContentBaseline(content, isModified: false);
+    }
+
+    private static long ComputeTextByteSize(string content, Encoding encoding, bool hasBom)
+    {
+        var preambleLength = hasBom ? encoding.GetPreamble().Length : 0;
+        return preambleLength + encoding.GetByteCount(content);
+    }
+
+    public event Action<string>? StatusMessageRequested;
+
     [RelayCommand]
     private async Task ToggleModeAsync()
     {
         // Only allow toggle for saved files
-        if (string.IsNullOrEmpty(FilePath)) return;
+        if (string.IsNullOrEmpty(FilePath))
+        {
+            StatusMessageRequested?.Invoke("Save the file first before switching between Text and Hex mode.");
+            return;
+        }
 
         // Block toggle when there are unsaved edits
-        if (IsModified) return;
+        if (IsModified)
+        {
+            StatusMessageRequested?.Invoke("Save or discard unsaved changes before switching between Text and Hex mode.");
+            return;
+        }
 
         if (Mode == FileOpenMode.Binary)
         {

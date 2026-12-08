@@ -122,6 +122,81 @@ public class BinaryDetectorTests
         Assert.Contains(path, trace.Messages);
     }
 
+    [Fact]
+    public async Task AnalyzeFileAsync_DetectsUtf32LeBomBeforeUtf16Le()
+    {
+        var bytes = new byte[] { 0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00 };
+        var path = CreateTempBinaryFile(bytes);
+        try
+        {
+            var result = await _detector.AnalyzeFileAsync(path);
+
+            Assert.False(result.IsBinary);
+            Assert.Equal("UTF-32 LE", result.DetectedEncoding);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task AnalyzeFileAsync_PlainTextStartingWithBMOrMZ_IsNotBinary()
+    {
+        var bmPath = CreateTempFile("BM25 ranking algorithm notes\nLine 2");
+        var mzPath = CreateTempFile("MZ header discussion in plain markdown text\n");
+        try
+        {
+            Assert.False(await _detector.IsBinaryFileAsync(bmPath));
+            Assert.False(await _detector.IsBinaryFileAsync(mzPath));
+        }
+        finally
+        {
+            File.Delete(bmPath);
+            File.Delete(mzPath);
+        }
+    }
+
+    [Fact]
+    public async Task AnalyzeFileAsync_OpenFileWithSharedWriter_StillDetectsText()
+    {
+        var path = CreateTempFile("Active log entry line 1\r\n");
+        try
+        {
+            using var writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            var result = await _detector.AnalyzeFileAsync(path);
+
+            Assert.False(result.IsBinary);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task AnalyzeFileAsync_Utf8SequenceCrossingSampleBoundary_RemainsUtf8()
+    {
+        var content = new string('a', 8191) + "é trailing text";
+        var path = CreateTempBinaryFile(System.Text.Encoding.UTF8.GetBytes(content));
+        try
+        {
+            var result = await _detector.AnalyzeFileAsync(path);
+
+            Assert.False(result.IsBinary);
+            Assert.Equal("UTF-8", result.DetectedEncoding);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task AnalyzeFileAsync_InvalidUtf8Text_DoesNotReportAscii()
+    {
+        var path = CreateTempBinaryFile([0x48, 0xE9, 0x6C, 0x6C, 0x6F]); // Windows-1252 "Héllo"
+        try
+        {
+            var result = await _detector.AnalyzeFileAsync(path);
+
+            Assert.False(result.IsBinary);
+            Assert.Equal("Windows-1252", result.DetectedEncoding);
+        }
+        finally { File.Delete(path); }
+    }
+
     private static string CreateTempFile(string content)
     {
         var path = Path.GetTempFileName();

@@ -30,4 +30,16 @@ public class IndentDetectorTests
         Assert.False(result.UseTabs);
         Assert.Equal(2, result.IndentSize);
     }
+
+    [Fact]
+    public void Detect_EmptyOrUnindentedText_UsesConfiguredDefaults()
+    {
+        var emptyResult = IndentDetector.Detect("", defaultUseTabs: true, defaultIndentSize: 2);
+        var flatResult = IndentDetector.Detect("line1\nline2", defaultUseTabs: false, defaultIndentSize: 2);
+
+        Assert.True(emptyResult.UseTabs);
+        Assert.Equal(2, emptyResult.IndentSize);
+        Assert.False(flatResult.UseTabs);
+        Assert.Equal(2, flatResult.IndentSize);
+    }
 }

@@ -43,6 +43,9 @@ public partial class MainViewModel : ObservableObject
     private ObservableCollection<string> _recentFiles = new();
 
     [ObservableProperty]
+    private ObservableCollection<string> _savedSessions = new();
+
+    [ObservableProperty]
     private bool _isWordWrapEnabled;
 
     [ObservableProperty]
@@ -116,6 +119,7 @@ public partial class MainViewModel : ObservableObject
     public event Action<int>? MacroPlaybackRequested;
     public event Action? ToggleFilterPanelRequested;
     public event Action? EditorStateCaptureRequested;
+    public event Action? CheckForUpdatesRequested;
     public bool HasUnresolvedSessionEntries =>
         _sessionCoordinator.ShutdownRestoreStatus.RequiresCarryForward;
 
@@ -145,15 +149,31 @@ public partial class MainViewModel : ObservableObject
         // Restore settings
         _isWordWrapEnabled = settingsService.WordWrapEnabled;
         _isWhitespaceVisible = settingsService.ShowWhitespace;
+        _isFoldingEnabled = settingsService.FoldingEnabled ?? true;
+        _isMinimapVisible = settingsService.MinimapVisible;
+        _isAutoReloadEnabled = settingsService.AutoReloadEnabled;
+        _isIndentGuidesEnabled = settingsService.IndentGuidesEnabled ?? true;
+        _isBreadcrumbVisible = settingsService.BreadcrumbVisible ?? true;
         _editorFontSize = settingsService.EditorFontSize > 0 ? settingsService.EditorFontSize : 14;
 
         foreach (var path in settingsService.RecentFiles)
             _recentFiles.Add(path);
 
+        RefreshSavedSessions();
+
         // Wire up file tree events
         FileTree.FileOpenRequested += OnFileOpenRequested;
 
         _isInitializing = false;
+    }
+
+    public void RefreshSavedSessions()
+    {
+        SavedSessions.Clear();
+        var names = _workspaceService.GetSavedSessionNames();
+        if (names == null) return;
+        foreach (var name in names)
+            SavedSessions.Add(name);
     }
 
     private async void OnFileOpenRequested(object? sender, string filePath)
@@ -212,8 +232,8 @@ public partial class MainViewModel : ObservableObject
                 return;
             }
 
-            await SelectedTab.SaveCommand.ExecuteAsync(null);
-            StatusText = $"Saved: {SelectedTab.FileName}";
+            if (await SelectedTab.SaveDocumentAsync())
+                StatusText = $"Saved: {SelectedTab.FileName}";
         }
         catch (Exception ex)
         {
@@ -228,8 +248,8 @@ public partial class MainViewModel : ObservableObject
 
         try
         {
-            await SelectedTab.SaveAsCommand.ExecuteAsync(null);
-            StatusText = $"Saved: {SelectedTab.FileName}";
+            if (await SelectedTab.SaveDocumentAsAsync())
+                StatusText = $"Saved: {SelectedTab.FileName}";
         }
         catch (Exception ex)
         {
@@ -390,6 +410,7 @@ public partial class MainViewModel : ObservableObject
     partial void OnIsFoldingEnabledChanged(bool value)
     {
         if (_isInitializing) return;
+        _settingsService.FoldingEnabled = value;
         StatusText = value ? "Code Folding: On" : "Code Folding: Off";
     }
 
@@ -399,6 +420,7 @@ public partial class MainViewModel : ObservableObject
     partial void OnIsMinimapVisibleChanged(bool value)
     {
         if (_isInitializing) return;
+        _settingsService.MinimapVisible = value;
         StatusText = value ? "Minimap: Visible" : "Minimap: Hidden";
     }
 
@@ -408,6 +430,7 @@ public partial class MainViewModel : ObservableObject
     partial void OnIsAutoReloadEnabledChanged(bool value)
     {
         if (_isInitializing) return;
+        _settingsService.AutoReloadEnabled = value;
         StatusText = value ? "Auto-Reload: On" : "Auto-Reload: Off";
     }
 
@@ -444,6 +467,7 @@ public partial class MainViewModel : ObservableObject
     partial void OnIsIndentGuidesEnabledChanged(bool value)
     {
         if (_isInitializing) return;
+        _settingsService.IndentGuidesEnabled = value;
         StatusText = value ? "Indent Guides: On" : "Indent Guides: Off";
     }
 
@@ -453,6 +477,7 @@ public partial class MainViewModel : ObservableObject
     partial void OnIsBreadcrumbVisibleChanged(bool value)
     {
         if (_isInitializing) return;
+        _settingsService.BreadcrumbVisible = value;
         StatusText = value ? "Breadcrumb Bar: Visible" : "Breadcrumb Bar: Hidden";
     }
 
@@ -470,6 +495,9 @@ public partial class MainViewModel : ObservableObject
 
     [RelayCommand]
     private void OpenSettings() => OpenSettingsRequested?.Invoke();
+
+    [RelayCommand]
+    private void CheckForUpdates() => CheckForUpdatesRequested?.Invoke();
 
     [RelayCommand]
     private void ToggleCommandRunner() => IsCommandRunnerVisible = !IsCommandRunnerVisible;
@@ -555,15 +583,23 @@ public partial class MainViewModel : ObservableObject
         if (SelectedTab == null || string.IsNullOrEmpty(SelectedTab.FilePath) || string.IsNullOrEmpty(encodingName))
             return;
 
+        if (SelectedTab.IsModified)
+        {
+            var confirm = _dialogService.ShowMessage(
+                $"Re-reading '{SelectedTab.FileName}' with {encodingName} will discard unsaved changes. Continue?",
+                "FastEdit - Change Encoding",
+                DialogButtons.YesNo,
+                DialogIcon.Warning);
+            if (confirm != Services.Interfaces.DialogResult.Yes)
+                return;
+        }
+
         try
         {
             System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
             var encoding = System.Text.Encoding.GetEncoding(encodingName);
-            var bytes = await _fileSystemService.ReadAllBytesAsync(SelectedTab.FilePath);
-            var content = encoding.GetString(bytes);
-            SelectedTab.Content = content;
-            SelectedTab.Encoding = encoding.EncodingName;
-            StatusText = $"Re-read with {encoding.EncodingName}";
+            await SelectedTab.ReloadWithEncodingAsync(encoding);
+            StatusText = $"Re-read with {SelectedTab.Encoding}";
         }
         catch (Exception ex)
         {
@@ -682,6 +718,7 @@ public partial class MainViewModel : ObservableObject
         try
         {
             _workspaceService.SaveNamedSession(name, session);
+            RefreshSavedSessions();
             StatusText = $"Session saved: {name}";
         }
         catch (Exception ex)
@@ -808,11 +845,15 @@ public partial class MainViewModel : ObservableObject
     partial void OnSelectedTabChanged(EditorTabViewModel? oldValue, EditorTabViewModel? newValue)
     {
         if (oldValue != null)
+        {
             oldValue.PropertyChanged -= OnSelectedTabPropertyChanged;
+            oldValue.StatusMessageRequested -= OnTabStatusMessageRequested;
+        }
 
         if (newValue != null)
         {
             newValue.PropertyChanged += OnSelectedTabPropertyChanged;
+            newValue.StatusMessageRequested += OnTabStatusMessageRequested;
             UpdateStatusForTab(newValue);
             _ = UpdateGitBranchAsync(newValue.FilePath);
         }
@@ -821,6 +862,11 @@ public partial class MainViewModel : ObservableObject
             StatusText = "Ready";
             GitBranch = "";
         }
+    }
+
+    private void OnTabStatusMessageRequested(string message)
+    {
+        StatusText = message;
     }
 
     private void OnSelectedTabPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)

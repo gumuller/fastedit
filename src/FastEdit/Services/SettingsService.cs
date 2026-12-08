@@ -24,6 +24,7 @@ public class SettingsService : ISettingsService, IShutdownSessionStore
     private PendingNonSessionSettings _pendingNonSessionSettings;
 
     public event EventHandler? AutoSaveIntervalChanged;
+    public event EventHandler? EditorSettingsChanged;
 
     public SettingsService(IFileSystemService fileSystem)
         : this(
@@ -108,6 +109,56 @@ public class SettingsService : ISettingsService, IShutdownSessionStore
         set
         {
             _settings.ShowWhitespace = value;
+            Save();
+        }
+    }
+
+    public bool? FoldingEnabled
+    {
+        get => _settings.FoldingEnabled;
+        set
+        {
+            _settings.FoldingEnabled = value ?? true;
+            Save();
+        }
+    }
+
+    public bool MinimapVisible
+    {
+        get => _settings.MinimapVisible;
+        set
+        {
+            _settings.MinimapVisible = value;
+            Save();
+        }
+    }
+
+    public bool AutoReloadEnabled
+    {
+        get => _settings.AutoReloadEnabled;
+        set
+        {
+            _settings.AutoReloadEnabled = value;
+            Save();
+        }
+    }
+
+    public bool? IndentGuidesEnabled
+    {
+        get => _settings.IndentGuidesEnabled;
+        set
+        {
+            _settings.IndentGuidesEnabled = value ?? true;
+            Save();
+        }
+    }
+
+    public bool? BreadcrumbVisible
+    {
+        get => _settings.BreadcrumbVisible;
+        set
+        {
+            _settings.BreadcrumbVisible = value ?? true;
             Save();
         }
     }
@@ -231,8 +282,13 @@ public class SettingsService : ISettingsService, IShutdownSessionStore
         get => _settings.TabSize;
         set
         {
-            _settings.TabSize = value;
+            var normalized = Math.Clamp(value, 1, 16);
+            if (_settings.TabSize == normalized)
+                return;
+
+            _settings.TabSize = normalized;
             Save();
+            EditorSettingsChanged?.Invoke(this, EventArgs.Empty);
         }
     }
 
@@ -241,8 +297,12 @@ public class SettingsService : ISettingsService, IShutdownSessionStore
         get => _settings.UseTabs;
         set
         {
+            if (_settings.UseTabs == value)
+                return;
+
             _settings.UseTabs = value;
             Save();
+            EditorSettingsChanged?.Invoke(this, EventArgs.Empty);
         }
     }
 
@@ -251,8 +311,12 @@ public class SettingsService : ISettingsService, IShutdownSessionStore
         get => _settings.CursorStyle;
         set
         {
+            if (string.Equals(_settings.CursorStyle, value, StringComparison.Ordinal))
+                return;
+
             _settings.CursorStyle = value;
             Save();
+            EditorSettingsChanged?.Invoke(this, EventArgs.Empty);
         }
     }
 
@@ -529,6 +593,11 @@ public class SettingsService : ISettingsService, IShutdownSessionStore
         public List<string> RecentFiles { get; set; } = new();
         public bool WordWrapEnabled { get; set; }
         public bool ShowWhitespace { get; set; }
+        public bool FoldingEnabled { get; set; } = true;
+        public bool MinimapVisible { get; set; }
+        public bool AutoReloadEnabled { get; set; }
+        public bool IndentGuidesEnabled { get; set; } = true;
+        public bool BreadcrumbVisible { get; set; } = true;
         public double EditorFontSize { get; set; } = 14;
         public bool CheckForUpdatesOnStartup { get; set; } = true;
         public int AutoSaveIntervalSeconds { get; set; } = 30;

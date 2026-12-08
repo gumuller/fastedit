@@ -5,6 +5,7 @@ using FastEdit.ViewModels;
 public interface ISettingsService
 {
     event EventHandler? AutoSaveIntervalChanged;
+    event EventHandler? EditorSettingsChanged;
 
     string ThemeName { get; set; }
     string? LastOpenedFolder { get; set; }
@@ -13,6 +14,11 @@ public interface ISettingsService
     List<string> RecentFiles { get; set; }
     bool WordWrapEnabled { get; set; }
     bool ShowWhitespace { get; set; }
+    bool? FoldingEnabled { get; set; }
+    bool MinimapVisible { get; set; }
+    bool AutoReloadEnabled { get; set; }
+    bool? IndentGuidesEnabled { get; set; }
+    bool? BreadcrumbVisible { get; set; }
     bool CheckForUpdatesOnStartup { get; set; }
     int AutoSaveIntervalSeconds { get; set; }
     int TabSize { get; set; }

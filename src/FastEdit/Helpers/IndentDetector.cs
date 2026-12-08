@@ -4,10 +4,11 @@ public static class IndentDetector
 {
     public record IndentInfo(bool UseTabs, int IndentSize);
 
-    public static IndentInfo Detect(string text)
+    public static IndentInfo Detect(string text, bool defaultUseTabs = false, int defaultIndentSize = 4)
     {
+        var fallbackSize = defaultIndentSize > 0 ? defaultIndentSize : 4;
         if (string.IsNullOrEmpty(text))
-            return new IndentInfo(false, 4);
+            return new IndentInfo(defaultUseTabs, fallbackSize);
 
         var lines = text.Split('\n');
         int tabLines = 0;
@@ -33,10 +34,13 @@ public static class IndentDetector
             prevIndent = indentation.CurrentIndent;
         }
 
-        if (tabLines > spaceLines)
-            return new IndentInfo(true, 4);
+        if (tabLines == 0 && spaceLines == 0)
+            return new IndentInfo(defaultUseTabs, fallbackSize);
 
-        return new IndentInfo(false, FindMostCommonIndentSize(indentDiffs));
+        if (tabLines > spaceLines)
+            return new IndentInfo(true, fallbackSize);
+
+        return new IndentInfo(false, FindMostCommonIndentSize(indentDiffs, fallbackSize));
     }
 
     private static LineIndentAnalysis AnalyzeLineIndent(
@@ -66,9 +70,9 @@ public static class IndentDetector
         return spaces;
     }
 
-    private static int FindMostCommonIndentSize(IReadOnlyDictionary<int, int> indentDiffs)
+    private static int FindMostCommonIndentSize(IReadOnlyDictionary<int, int> indentDiffs, int fallbackSize)
     {
-        var bestSize = 4;
+        var bestSize = fallbackSize;
         var bestCount = 0;
         foreach (var (size, count) in indentDiffs)
         {

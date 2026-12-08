@@ -189,6 +189,15 @@
                 <MenuItem Header="Save Wor_kspace As..." Command="{Binding SaveWorkspaceCommand}"/>
                 <Separator/>
                 <MenuItem Header="Save Sessio_n As..." Command="{Binding SaveSessionAsCommand}"/>
+                <MenuItem Header="_Load Session" ItemsSource="{Binding SavedSessions}">
+                    <MenuItem.ItemContainerStyle>
+                        <Style TargetType="MenuItem" BasedOn="{StaticResource {x:Type MenuItem}}">
+                            <Setter Property="Header" Value="{Binding}"/>
+                            <Setter Property="Command" Value="{Binding Data.LoadSessionCommand, Source={StaticResource ViewModelProxy}}"/>
+                            <Setter Property="CommandParameter" Value="{Binding}"/>
+                        </Style>
+                    </MenuItem.ItemContainerStyle>
+                </MenuItem>
                 <Separator/>
                 <MenuItem Header="_Save" Command="{Binding SaveCommand}" InputGestureText="Ctrl+S"/>
                 <MenuItem Header="Save _As..." Command="{Binding SaveAsCommand}" InputGestureText="Ctrl+Shift+S"/>
@@ -199,7 +208,7 @@
                     <MenuItem.ItemContainerStyle>
                         <Style TargetType="MenuItem" BasedOn="{StaticResource {x:Type MenuItem}}">
                             <Setter Property="Header" Value="{Binding}"/>
-                            <Setter Property="Command" Value="{Binding Data.OpenRecentFileAsyncCommand, Source={StaticResource ViewModelProxy}}"/>
+                            <Setter Property="Command" Value="{Binding Data.OpenRecentFileCommand, Source={StaticResource ViewModelProxy}}"/>
                             <Setter Property="CommandParameter" Value="{Binding}"/>
                         </Style>
                     </MenuItem.ItemContainerStyle>
@@ -326,6 +335,8 @@
                 <MenuItem Header="_Refresh Themes" Command="{Binding RefreshThemesCommand}"/>
             </MenuItem>
             <MenuItem Header="_Help">
+                <MenuItem Header="Check for _Updates..." Command="{Binding CheckForUpdatesCommand}"/>
+                <Separator/>
                 <MenuItem Header="_About" Click="About_Click"/>
             </MenuItem>
         </Menu>
@@ -502,20 +513,39 @@
                 <ContentControl x:Name="SecondaryEditorContent" Grid.Column="2"
                                 Content="{Binding SecondaryTab}"
                                 Visibility="{Binding IsSideBySideMode, Converter={StaticResource BoolToVisibilityConverter}}">
-                    <ContentControl.ContentTemplate>
-                        <DataTemplate>
-                            <controls:EditorHost
-                                DataContext="{Binding}"
-                                LineFilterService="{Binding LineFilterService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
-                                ThemeService="{Binding ThemeService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
-                                SettingsService="{Binding SettingsService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
-                                TextToolsService="{Binding TextToolsService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
-                                MacroService="{Binding MacroService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
-                                DialogService="{Binding DialogService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
-                                FileSystemService="{Binding FileSystemService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
-                                MainViewModel="{Binding MainViewModel, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"/>
-                        </DataTemplate>
-                    </ContentControl.ContentTemplate>
+                    <ContentControl.Style>
+                        <Style TargetType="ContentControl">
+                            <Setter Property="ContentTemplate">
+                                <Setter.Value>
+                                    <DataTemplate>
+                                        <controls:EditorHost
+                                            DataContext="{Binding}"
+                                            LineFilterService="{Binding LineFilterService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
+                                            ThemeService="{Binding ThemeService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
+                                            SettingsService="{Binding SettingsService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
+                                            TextToolsService="{Binding TextToolsService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
+                                            MacroService="{Binding MacroService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
+                                            DialogService="{Binding DialogService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
+                                            FileSystemService="{Binding FileSystemService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"
+                                            MainViewModel="{Binding MainViewModel, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"/>
+                                    </DataTemplate>
+                                </Setter.Value>
+                            </Setter>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding SecondaryTab.Mode}" Value="{x:Static vm:FileOpenMode.LargeText}">
+                                    <Setter Property="ContentTemplate">
+                                        <Setter.Value>
+                                            <DataTemplate>
+                                                <controls:LargeFileViewer
+                                                    DataContext="{Binding}"
+                                                    FilterService="{Binding LineFilterService, RelativeSource={RelativeSource AncestorType={x:Type ui:FluentWindow}}}"/>
+                                            </DataTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </ContentControl.Style>
                 </ContentControl>
 
                 <!-- Empty State -->

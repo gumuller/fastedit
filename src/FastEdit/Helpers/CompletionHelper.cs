@@ -37,9 +37,9 @@ public static class CompletionHelper
         return results;
     }
 
-    private static int FindWordStart(TextDocument document, int offset)
+    public static int FindWordStart(TextDocument document, int offset)
     {
-        int start = offset;
+        int start = Math.Clamp(offset, 0, document.TextLength);
         while (start > 0)
         {
             char ch = document.GetCharAt(start - 1);

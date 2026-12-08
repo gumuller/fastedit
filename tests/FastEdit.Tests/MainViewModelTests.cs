@@ -1714,6 +1714,65 @@ public class MainViewModelTests
         await _sut.ChangeEncodingCommand.ExecuteAsync("us-ascii");
 
         Assert.Equal("hello", _sut.SelectedTab!.Content);
+        Assert.False(_sut.SelectedTab.IsModified);
+        Assert.Equal("us-ascii", _sut.SelectedTab.FileEncoding.WebName);
+    }
+
+    [Fact]
+    public async Task ChangeEncoding_DirtyTab_DecliningPromptPreservesEdits()
+    {
+        var tab = CreateMockTab("test.txt", @"C:\test.txt");
+        tab.Content = "unsaved edits";
+        _sut.Tabs.Add(tab);
+        _sut.SelectedTab = tab;
+        _dialogService.Setup(d => d.ShowMessage(
+                It.IsAny<string>(), It.IsAny<string>(), DialogButtons.YesNo, DialogIcon.Warning))
+            .Returns(DialogResult.No);
+
+        await _sut.ChangeEncodingCommand.ExecuteAsync("us-ascii");
+
+        Assert.Equal("unsaved edits", tab.Content);
+        Assert.True(tab.IsModified);
+    }
+
+    [Fact]
+    public async Task Save_CancelledDialog_DoesNotReportSaved()
+    {
+        var tab = CreateMockTab("Untitled-1", "");
+        tab.Content = "draft";
+        _sut.Tabs.Add(tab);
+        _sut.SelectedTab = tab;
+        _sut.StatusText = "Ready";
+        _dialogService.Setup(d => d.ShowSaveFileDialog(It.IsAny<string>(), "Untitled-1", null))
+            .Returns((string?)null);
+
+        await _sut.SaveCommand.ExecuteAsync(null);
+
+        Assert.DoesNotContain("Saved:", _sut.StatusText);
+        Assert.True(tab.IsModified);
+    }
+
+    [Fact]
+    public void UpdateService_SelectDownloadUrl_PicksMatchingArchitectureInstaller()
+    {
+        var json = System.Text.Json.JsonDocument.Parse("""
+        {
+            "html_url": "https://github.com/gumuller/fastedit/releases/tag/v1.2.0",
+            "assets": [
+                { "name": "FastEdit-SelfSigned.cer", "browser_download_url": "https://example/cert.cer" },
+                { "name": "FastEdit-1.2.0-arm64-setup.exe", "browser_download_url": "https://example/arm64-setup.exe" },
+                { "name": "FastEdit-1.2.0-x64-setup.exe", "browser_download_url": "https://example/x64-setup.exe" }
+            ]
+        }
+        """).RootElement;
+
+        var x64Url = FastEdit.Services.UpdateService.SelectDownloadUrl(
+            json, System.Runtime.InteropServices.Architecture.X64, "fallback");
+        var arm64Url = FastEdit.Services.UpdateService.SelectDownloadUrl(
+            json, System.Runtime.InteropServices.Architecture.Arm64, "fallback");
+
+        Assert.Equal("https://example/x64-setup.exe", x64Url);
+        Assert.Equal("https://example/arm64-setup.exe", arm64Url);
     }
 
     [Fact]

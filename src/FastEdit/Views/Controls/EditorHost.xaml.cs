@@ -58,6 +58,7 @@ public partial class EditorHost : UserControl
         new(TimeSpan.FromMilliseconds(150));
     private readonly EditorExternalReloadCoordinator _externalReloadCoordinator;
     private bool _isRuntimeAttached;
+    private bool _isPlayingBackMacro;
     private EditorTabViewModel? _pendingStateRestoreVm;
     private int _stateRestoreVersion;
 
@@ -71,6 +72,16 @@ public partial class EditorHost : UserControl
             [MacroAction.DuplicateLine] = static (host, _, _) => host.OnDuplicateLineRequested(),
             [MacroAction.MoveLineUp] = static (host, _, _) => host.OnMoveLineRequested(true),
             [MacroAction.MoveLineDown] = static (host, _, _) => host.OnMoveLineRequested(false),
+            [MacroAction.FormatDocument] = static (host, _, _) => host.OnFormatDocumentRequested(),
+            [MacroAction.MinifyDocument] = static (host, _, _) => host.OnMinifyDocumentRequested(),
+            [MacroAction.ToUpperCase] = static (host, _, _) => host.OnTextToolRequested(TextToolOperation.UpperCase),
+            [MacroAction.ToLowerCase] = static (host, _, _) => host.OnTextToolRequested(TextToolOperation.LowerCase),
+            [MacroAction.TrimTrailing] = static (host, _, _) => host.OnTextToolRequested(TextToolOperation.TrimTrailing),
+            [MacroAction.RemoveDuplicateLines] = static (host, _, _) => host.OnTextToolRequested(TextToolOperation.RemoveDuplicateLines),
+            [MacroAction.SortLinesAsc] = static (host, _, _) => host.OnTextToolRequested(TextToolOperation.SortLinesAsc),
+            [MacroAction.SortLinesDesc] = static (host, _, _) => host.OnTextToolRequested(TextToolOperation.SortLinesDesc),
+            [MacroAction.TabsToSpaces] = static (host, _, _) => host.OnTextToolRequested(TextToolOperation.TabsToSpaces),
+            [MacroAction.SpacesToTabs] = static (host, _, _) => host.OnTextToolRequested(TextToolOperation.SpacesToTabs),
             [MacroAction.TextTool] = static (host, step, _) => host.RunMacroTextTool(step.Parameter),
         };
 
@@ -292,6 +303,13 @@ public partial class EditorHost : UserControl
             _themeService.ThemeChanged += OnThemeChanged;
         }
 
+        // Subscribe to live editor settings changes (CursorStyle, TabSize, UseTabs)
+        if (_settingsService != null)
+        {
+            _settingsService.EditorSettingsChanged -= OnEditorSettingsChanged;
+            _settingsService.EditorSettingsChanged += OnEditorSettingsChanged;
+        }
+
         // Subscribe to ViewModel events for editor actions
         if (_mainViewModel != null)
             SubscribeToMainViewModel(_mainViewModel);
@@ -322,9 +340,13 @@ public partial class EditorHost : UserControl
             _lineFilterService.FiltersChanged -= OnLineFiltersChanged;
         if (_themeService != null)
             _themeService.ThemeChanged -= OnThemeChanged;
+        if (_settingsService != null)
+            _settingsService.EditorSettingsChanged -= OnEditorSettingsChanged;
         if (_mainViewModel != null)
             UnsubscribeFromMainViewModel(_mainViewModel);
 
+        TextEditor.TextArea.TextEntering -= OnMacroTextEntering;
+        TextEditor.TextArea.PreviewKeyDown -= OnMacroPreviewKeyDown;
         TextEditor.TextArea.Caret.PositionChanged -= OnCaretPositionChangedForBrackets;
         TextEditor.TextArea.SelectionChanged -= OnSelectionChangedForOccurrences;
         TextEditor.TextChanged -= TextEditor_TextChanged;
@@ -471,6 +493,27 @@ public partial class EditorHost : UserControl
             _caretAdorner.CaretStyle = _settingsService.CursorStyle;
     }
 
+    private void OnEditorSettingsChanged(object? sender, EventArgs e)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            ApplyCaretStyle();
+            if (_settingsService != null)
+            {
+                var tabSize = _settingsService.TabSize > 0 ? _settingsService.TabSize : 4;
+                TextEditor.Options.IndentationSize = tabSize;
+                TextEditor.Options.ConvertTabsToSpaces = !_settingsService.UseTabs;
+                if (SplitEditor != null)
+                {
+                    SplitEditor.Options.IndentationSize = tabSize;
+                    SplitEditor.Options.ConvertTabsToSpaces = !_settingsService.UseTabs;
+                }
+                if (_currentVm != null && IsTextMode(_currentVm))
+                    _currentVm.IndentInfo = _settingsService.UseTabs ? "Tabs" : $"Spaces: {tabSize}";
+            }
+        });
+    }
+
     // --- Find & Replace ---
     private void OnFindRequested()
     {
@@ -527,17 +570,24 @@ public partial class EditorHost : UserControl
         var doc = TextEditor.Document;
         var selection = TextEditor.TextArea.Selection;
 
-        // If current selection matches the search pattern, replace it
+        // If current selection matches the search pattern, replace it (respecting Case, WholeWords, Regex)
         if (!selection.IsEmpty)
         {
-            var selectedText = selection.GetText();
-            bool matches = _searchPanel.MatchCase
-                ? selectedText == searchPattern
-                : string.Equals(selectedText, searchPattern, StringComparison.OrdinalIgnoreCase);
-
-            if (matches)
+            var segment = selection.SurroundingSegment;
+            SearchReplaceHelper.TryReplaceSelection(
+                doc,
+                segment.Offset,
+                segment.Length,
+                searchPattern,
+                replaceText,
+                _searchPanel.MatchCase,
+                _searchPanel.WholeWords,
+                _searchPanel.UseRegex,
+                out var error);
+            if (error != null)
             {
-                doc.Replace(selection.SurroundingSegment.Offset, selection.SurroundingSegment.Length, replaceText);
+                SetStatus(error);
+                return;
             }
         }
 
@@ -553,23 +603,20 @@ public partial class EditorHost : UserControl
         var replaceText = _replaceTextBox.Text ?? "";
         if (string.IsNullOrEmpty(searchPattern)) return;
 
-        var doc = TextEditor.Document;
-        var comparison = _searchPanel.MatchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-        var text = doc.Text;
-        int count = 0;
+        var count = SearchReplaceHelper.ReplaceAll(
+            TextEditor.Document,
+            searchPattern,
+            replaceText,
+            _searchPanel.MatchCase,
+            _searchPanel.WholeWords,
+            _searchPanel.UseRegex,
+            out var error);
 
-        doc.BeginUpdate();
-        // Replace from end to start to preserve offsets
-        int index = text.LastIndexOf(searchPattern, comparison);
-        while (index >= 0)
+        if (error != null)
         {
-            doc.Replace(index, searchPattern.Length, replaceText);
-            count++;
-            if (index == 0) break;
-            text = doc.Text;
-            index = text.LastIndexOf(searchPattern, index - 1, comparison);
+            SetStatus(error);
+            return;
         }
-        doc.EndUpdate();
 
         SetStatus($"Replaced {count} occurrence(s)");
     }
@@ -595,6 +642,7 @@ public partial class EditorHost : UserControl
     private void OnDuplicateLineRequested()
     {
         if (!IsActiveEditorHost() || !IsTextMode(_currentVm)) return;
+        RecordMacroStepIfRecording(new MacroStep(MacroAction.DuplicateLine));
         DuplicateLine();
     }
 
@@ -615,6 +663,7 @@ public partial class EditorHost : UserControl
     private void OnMoveLineRequested(bool moveUp)
     {
         if (!IsActiveEditorHost() || !IsTextMode(_currentVm)) return;
+        RecordMacroStepIfRecording(new MacroStep(moveUp ? MacroAction.MoveLineUp : MacroAction.MoveLineDown));
         if (moveUp) MoveLineUp(); else MoveLineDown();
     }
 
@@ -675,13 +724,18 @@ public partial class EditorHost : UserControl
             output = FormatHelper.PrettyPrintJson(TextEditor.Text);
         else if (FormatHelper.IsXmlLanguage(lang))
             output = FormatHelper.PrettyPrintXml(TextEditor.Text);
-        else return;
+        else
+        {
+            SetStatus("Format Document supports JSON and XML files.");
+            return;
+        }
 
         if (output.error != null)
         {
             SetStatus(output.error);
             return;
         }
+        RecordMacroStepIfRecording(new MacroStep(MacroAction.FormatDocument));
         TextEditor.Document.Text = output.result;
     }
 
@@ -695,13 +749,18 @@ public partial class EditorHost : UserControl
             output = FormatHelper.MinifyJson(TextEditor.Text);
         else if (FormatHelper.IsXmlLanguage(lang))
             output = FormatHelper.MinifyXml(TextEditor.Text);
-        else return;
+        else
+        {
+            SetStatus("Minify Document supports JSON and XML files.");
+            return;
+        }
 
         if (output.error != null)
         {
             SetStatus(output.error);
             return;
         }
+        RecordMacroStepIfRecording(new MacroStep(MacroAction.MinifyDocument));
         TextEditor.Document.Text = output.result;
     }
 
@@ -711,6 +770,8 @@ public partial class EditorHost : UserControl
         if (!IsActiveEditorHost() || !IsTextMode(_currentVm)) return;
 
         if (_textToolsService == null) return;
+
+        RecordMacroStepIfRecording(new MacroStep(MacroAction.TextTool, operation.ToString()));
 
         bool hasSelection = TextEditor.SelectionLength > 0;
         string input = hasSelection ? TextEditor.SelectedText : TextEditor.Text;
@@ -834,6 +895,12 @@ public partial class EditorHost : UserControl
     private static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
 
     // --- Macro Recording/Playback ---
+    private void RecordMacroStepIfRecording(MacroStep step)
+    {
+        if (!_isPlayingBackMacro && _macroService?.IsRecording == true)
+            _macroService.RecordStep(step);
+    }
+
     private void OnMacroStartRecording()
     {
         if (!IsActiveEditorHost()) return;
@@ -841,8 +908,11 @@ public partial class EditorHost : UserControl
 
         _macroService.StartRecording();
 
-        // Hook into text input for recording
+        // Hook into text input and editing keys for recording (avoid duplicate subscriptions)
+        TextEditor.TextArea.TextEntering -= OnMacroTextEntering;
         TextEditor.TextArea.TextEntering += OnMacroTextEntering;
+        TextEditor.TextArea.PreviewKeyDown -= OnMacroPreviewKeyDown;
+        TextEditor.TextArea.PreviewKeyDown += OnMacroPreviewKeyDown;
 
         SetStatus("🔴 Recording macro...");
     }
@@ -854,15 +924,41 @@ public partial class EditorHost : UserControl
 
         _macroService.StopRecording();
         TextEditor.TextArea.TextEntering -= OnMacroTextEntering;
+        TextEditor.TextArea.PreviewKeyDown -= OnMacroPreviewKeyDown;
 
         SetStatus($"Macro recorded: {_macroService.RecordedStepCount} step(s)");
     }
 
     private void OnMacroTextEntering(object? sender, System.Windows.Input.TextCompositionEventArgs e)
     {
-        if (_macroService?.IsRecording == true && !string.IsNullOrEmpty(e.Text))
+        if (!_isPlayingBackMacro && _macroService?.IsRecording == true && !string.IsNullOrEmpty(e.Text))
         {
+            if (e.Text == "\r" || e.Text == "\n" || e.Text == "\r\n")
+                return; // Recorded via Key.Enter in OnMacroPreviewKeyDown
+
             _macroService.RecordStep(new MacroStep(MacroAction.TypeText, e.Text));
+        }
+    }
+
+    private void OnMacroPreviewKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (_isPlayingBackMacro || _macroService?.IsRecording != true)
+            return;
+
+        if (Keyboard.Modifiers != ModifierKeys.None && Keyboard.Modifiers != ModifierKeys.Shift)
+            return;
+
+        switch (e.Key)
+        {
+            case Key.Back:
+                _macroService.RecordStep(new MacroStep(MacroAction.DeleteBackward));
+                break;
+            case Key.Delete:
+                _macroService.RecordStep(new MacroStep(MacroAction.DeleteForward));
+                break;
+            case Key.Enter:
+                _macroService.RecordStep(new MacroStep(MacroAction.NewLine));
+                break;
         }
     }
 
@@ -880,12 +976,22 @@ public partial class EditorHost : UserControl
 
         var steps = _macroService.GetRecordedSteps();
 
-        for (int i = 0; i < count; i++)
+        _isPlayingBackMacro = true;
+        TextEditor.Document.BeginUpdate();
+        try
         {
-            foreach (var step in steps)
+            for (int i = 0; i < count; i++)
             {
-                ExecuteMacroStep(step, _textToolsService);
+                foreach (var step in steps)
+                {
+                    ExecuteMacroStep(step, _textToolsService);
+                }
             }
+        }
+        finally
+        {
+            TextEditor.Document.EndUpdate();
+            _isPlayingBackMacro = false;
         }
 
         SetStatus($"Macro played {count} time(s)");
@@ -1209,6 +1315,12 @@ public partial class EditorHost : UserControl
 
     private bool IsActiveEditorHost()
     {
+        if (Window.GetWindow(this) is MainWindow mainWindow &&
+            mainWindow.ActiveEditorHost is { } activeHost)
+        {
+            return ReferenceEquals(activeHost, this);
+        }
+
         return _mainViewModel?.SelectedTab != null && _mainViewModel.SelectedTab == _currentVm;
     }
 
@@ -1535,7 +1647,9 @@ public partial class EditorHost : UserControl
 
     private void ApplyIndentSettings(EditorTabViewModel vm)
     {
-        var indentResult = IndentDetector.Detect(vm.Content);
+        var defaultUseTabs = _settingsService?.UseTabs ?? false;
+        var defaultTabSize = _settingsService?.TabSize is > 0 and <= 16 ? _settingsService.TabSize : 4;
+        var indentResult = IndentDetector.Detect(vm.Content, defaultUseTabs, defaultTabSize);
         TextEditor.Options.ConvertTabsToSpaces = !indentResult.UseTabs;
         TextEditor.Options.IndentationSize = indentResult.IndentSize;
         vm.IndentInfo = indentResult.UseTabs ? "Tabs" : $"Spaces: {indentResult.IndentSize}";
@@ -1651,7 +1765,11 @@ public partial class EditorHost : UserControl
 
         if (completions.Count == 0) return;
 
-        _completionWindow = new CompletionWindow(TextEditor.TextArea);
+        var wordStart = CompletionHelper.FindWordStart(TextEditor.Document, TextEditor.CaretOffset);
+        _completionWindow = new CompletionWindow(TextEditor.TextArea)
+        {
+            StartOffset = wordStart
+        };
         foreach (var item in completions)
             _completionWindow.CompletionList.CompletionData.Add(item);
 
